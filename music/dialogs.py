@@ -43,7 +43,7 @@ class SettingsDialog(QDialog):
         "general":  [("grp_start", ("resume", "resume_play", "single_window", "check_updates")),
                      ("grp_window", ("on_top", "media_keys", "smtc", "tray", "close_to_tray", "notify"))],
         "playlist": [("grp_search", ("search_path", "search_clear_on_play")),
-                     ("tab_playlist", ("groups", "follow_playing", "skip_dups", "confirm_clear"))],
+                     ("tab_playlist", ("groups", "follow_playing", "skip_dups", "confirm_clear", "watch_folders"))],
         "playback": [("grp_look", ("cover_colors", "waveform", "time_remaining", "lyrics", "meters"))],
     }
 
@@ -101,7 +101,7 @@ class SettingsDialog(QDialog):
         self.cols: dict[str, QCheckBox] = {}
         hidden = set(cfg.get("hidden_cols") or [])
         for key, name in (("n", "#"), ("artist", t("col_artist")), ("album", t("col_album")), ("len", t("col_len")),
-                          ("fav", "★")):
+                          ("fav", "★"), ("rating", t("col_rating"))):
             cb = QCheckBox(name)
             cb.setChecked(key not in hidden)
             self.cols[key] = cb
@@ -130,6 +130,13 @@ class SettingsDialog(QDialog):
         f.addRow("", _hint(t("prev_hint")))
         c.addWidget(box)
         self._groups(c, "playback")
+        mf = QFormLayout()
+        self.meters_style = QComboBox()
+        for key in ("bars", "spectrum"):
+            self.meters_style.addItem(t("ms_" + key), key)
+        self.meters_style.setCurrentIndex(max(0, self.meters_style.findData(cfg.get("meters_style", "bars"))))
+        mf.addRow(t("meters_style"), self.meters_style)
+        c.addLayout(mf)
         box = QGroupBox(t("mini"))
         f = QFormLayout(box)
         self.mini_look = QComboBox()
@@ -310,6 +317,7 @@ class SettingsDialog(QDialog):
         for k, cb in self.checks.items():
             self.cfg[k] = cb.isChecked()
         self.cfg["row_size"] = self.rows.currentData()
+        self.cfg["meters_style"] = self.meters_style.currentData()
         self.cfg["mini_style"] = self.mini_look.currentData()
         self.cfg["mini_opacity"] = int(self.mini_op.value())
         self.cfg["hidden_cols"] = [k for k, cb in self.cols.items() if not cb.isChecked()]
@@ -627,6 +635,8 @@ KEYS = [
     ("Ctrl + N / W / Tab", "k_tabs"), ("Ctrl + Q / Shift + Q", "k_queue"), ("Ctrl + D", "k_fav"),
     ("Ctrl + B / H", "k_library"), ("F2", "k_tags"), ("L", "k_lyrics"), ("V", "k_levels"), ("Ctrl + L", "k_load_pl"),
     ("Ctrl + S", "k_save_pl"), ("Ctrl + ,", "k_settings"), ("⏮ ⏯ ⏭ ⏹", "k_media"), ("F1", "k_keys"),
+    ("B", "k_ab"), ("Ctrl + R", "k_rec"), ("Ctrl + K", "k_bookmark"), ("Ctrl + 1…5 / 0", "k_rating"),
+    ("Ctrl + E", "k_effects"), ("Ctrl + I", "k_stats"), ("Shift + V", "k_spectrum"),
 ]
 
 
@@ -925,3 +935,155 @@ class TagEditorDialog(QDialog):
                 tr.tagged = True
             self.changed.append(tr)
         super().accept()
+
+
+class EffectsDialog(QDialog):
+    """Speed, balance / mono, bass, stereo widening, reverb, echo — heard at once (changed → apply_audio)."""
+    changed = Signal()
+    speed_changed = Signal(float)
+    KEYS = ("speed", "balance", "mono", "fx_bass", "fx_wide", "fx_reverb", "fx_echo")
+
+    def __init__(self, cfg: dict, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.saved = {k: cfg.get(k) for k in self.KEYS}
+        self.setWindowTitle(t("effects") + " — " + APP_TITLE)
+        self.setMinimumWidth(480)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.addWidget(_head(t("effects")))
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+
+        def slider(lo, hi, val, fmt):
+            row = QHBoxLayout()
+            sl = QSlider(Qt.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setValue(int(val))
+            lab = QLabel(fmt(sl.value()))
+            lab.setMinimumWidth(64)
+            lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            sl.valueChanged.connect(lambda v: lab.setText(fmt(v)))
+            row.addWidget(sl, 1)
+            row.addWidget(lab)
+            return sl, row
+
+        self.speed, r = slider(50, 200, round(float(cfg.get("speed", 1.0)) * 100), lambda v: f"{v / 100:.2f}×")
+        self.speed.setPageStep(5)
+        form.addRow(t("speed"), r)
+        self.balance, r = slider(-100, 100, cfg.get("balance", 0),
+                                 lambda v: t("bal_center") if v == 0 else (f"L {-v}" if v < 0 else f"R {v}"))
+        form.addRow(t("balance"), r)
+        self.mono = QCheckBox(t("mono"))
+        self.mono.setChecked(bool(cfg.get("mono")))
+        form.addRow("", self.mono)
+        self.bass, r = slider(0, 12, cfg.get("fx_bass", 0), lambda v: f"+{v} dB" if v else t("off"))
+        form.addRow(t("fx_bass"), r)
+        self.wide, r = slider(0, 100, cfg.get("fx_wide", 0), lambda v: f"{v} %" if v else t("off"))
+        form.addRow(t("fx_wide"), r)
+        self.reverb = QComboBox()
+        for key in ("off", "room", "hall"):
+            self.reverb.addItem(t("rev_" + key), key)
+        self.reverb.setCurrentIndex(max(0, self.reverb.findData(cfg.get("fx_reverb", "off"))))
+        form.addRow(t("fx_reverb"), self.reverb)
+        self.echo = QCheckBox(t("fx_echo"))
+        self.echo.setChecked(bool(cfg.get("fx_echo")))
+        form.addRow("", self.echo)
+        lay.addLayout(form)
+        reset = QPushButton(t("reset"))
+        reset.clicked.connect(self._reset)
+        row = QHBoxLayout()
+        row.addWidget(reset)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(_hint(t("effects_hint")))
+        lay.addWidget(_buttons(self))
+        self.speed.valueChanged.connect(lambda v: self.speed_changed.emit(v / 100))
+        for w in (self.balance, self.bass, self.wide):
+            w.valueChanged.connect(self._store)
+        self.mono.toggled.connect(self._store)
+        self.echo.toggled.connect(self._store)
+        self.reverb.currentIndexChanged.connect(self._store)
+
+    def _reset(self):
+        self.speed.setValue(100)
+        self.balance.setValue(0)
+        self.mono.setChecked(False)
+        self.bass.setValue(0)
+        self.wide.setValue(0)
+        self.reverb.setCurrentIndex(0)
+        self.echo.setChecked(False)
+
+    def _store(self, *_):
+        self.cfg["balance"] = self.balance.value()
+        self.cfg["mono"] = self.mono.isChecked()
+        self.cfg["fx_bass"] = self.bass.value()
+        self.cfg["fx_wide"] = self.wide.value()
+        self.cfg["fx_reverb"] = self.reverb.currentData()
+        self.cfg["fx_echo"] = self.echo.isChecked()
+        self.changed.emit()
+
+    def reject(self):
+        self.cfg.update(self.saved)
+        self.speed_changed.emit(float(self.saved.get("speed") or 1.0))
+        self.changed.emit()
+        super().reject()
+
+
+def fmt_hours(secs: float) -> str:
+    if secs < 60:
+        return t("s_only", int(secs))
+    m = int(secs // 60)
+    return t("hm", m // 60, m % 60) if m >= 60 else t("m_only", m)
+
+
+class StatsDialog(QDialog):
+    """Listening time, the most played tracks and artists; buttons open the smart playlists."""
+    open_tab = Signal(str)
+
+    def __init__(self, stats, parent=None):
+        super().__init__(parent)
+        import html
+        self.setWindowTitle(t("stats") + " — " + APP_TITLE)
+        self.setMinimumSize(620, 560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.addWidget(_head(t("stats")))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        tiles = ((t("st_today"), stats.listened(1)), (t("st_week"), stats.listened(7)),
+                 (t("st_month"), stats.listened(30)), (t("st_all"), stats.listened(None)))
+        for i, (name, secs) in enumerate(tiles):
+            box = QLabel(f"<div style='color: {style.MUTED}'>{name}</div>"
+                         f"<div style='font-size: 15pt; font-weight: 700'>{fmt_hours(secs)}</div>")
+            box.setStyleSheet(f"background: {style.PANEL2}; border: 1px solid {style.BORDER}; border-radius: 10px;"
+                              " padding: 8px 12px;")
+            grid.addWidget(box, 0, i)
+        lay.addLayout(grid)
+        lay.addWidget(_hint(t("st_plays", stats.total_plays(), len(stats.tracks))))
+
+        def table(rows, head):
+            out = [f"<div style='font-weight: 700; margin-top: 8px'>{head}</div><table cellspacing='0' cellpadding='3'>"]
+            for i, (a, b, c) in enumerate(rows, 1):
+                out.append(f"<tr><td style='color: {style.MUTED}' align='right'>{i}</td><td>{html.escape(a)}</td>"
+                           f"<td style='color: {style.MUTED}' align='right'>&nbsp;{b}</td>"
+                           f"<td style='color: {style.MUTED}' align='right'>&nbsp;{c}</td></tr>")
+            if not rows:
+                out.append(f"<tr><td style='color: {style.MUTED}'>{t('st_empty')}</td></tr>")
+            return "".join(out) + "</table>"
+
+        arts = [(name, t("plays_n", n), fmt_hours(secs)) for name, n, secs in stats.top_artists(10)]
+        trks = [((tr.artist + " — " if tr.artist else "") + tr.display_title(), t("plays_n", n), fmt_hours(secs))
+                for tr, n, secs in stats.top_tracks(10)]
+        body = QTextBrowser()
+        body.setOpenLinks(False)
+        body.setHtml(table(arts, t("st_artists")) + table(trks, t("st_tracks")))
+        lay.addWidget(body, 1)
+        row = QHBoxLayout()
+        for kind in ("top", "rated", "forgotten"):
+            b = QPushButton(t("tab_" + kind))
+            b.clicked.connect(lambda _=False, k=kind: (self.open_tab.emit(k), self.accept()))
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(_buttons(self, ok=False))

@@ -401,6 +401,7 @@ class Playlist:
         self._order: list[int] = []          # uids, shuffled; used when shuffle is on
         self._gone_at = 0                    # where the playing track was when it got removed
         self._map: dict[int, Track] = {}     # uid → track
+        self.folders: list[str] = []         # 2.0: folders this list was made from — it follows them
 
     # ── lookups
     def index_of(self, t: Track | None) -> int:
@@ -426,6 +427,25 @@ class Playlist:
                 have.add(key)
                 out.append(t)
         return out
+
+    def duplicates(self) -> set[int]:
+        """uids of the second, third… copy of the same file (or CUE track)."""
+        seen: set = set()
+        out: set[int] = set()
+        for t in self.tracks:
+            k = (t.path if t.is_stream else os.path.normcase(os.path.abspath(t.path)), round(t.start, 2))
+            if k in seen:
+                out.add(t.uid)
+            else:
+                seen.add(k)
+        return out
+
+    def add_folders(self, paths: list[str]):
+        for p in paths:
+            if not is_url(p) and os.path.isdir(p):
+                a = os.path.abspath(p)
+                if not any(os.path.normcase(a) == os.path.normcase(f) for f in self.folders):
+                    self.folders.append(a)
 
     def _seq(self) -> list[Track]:
         if not self.shuffle:
@@ -530,3 +550,29 @@ def _tn(t: Track):
         return (int(t.number or 0), t.start)
     except ValueError:
         return (0, t.start)
+
+
+# ── 2.0: playlists that follow their folders ─────────────────
+def _under(path: str, folder: str) -> bool:
+    p, f = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
+    return p == f or p.startswith(f.rstrip("\\/") + os.sep)
+
+
+def scan_folders(folders: list[str], tracks: list[Track]) -> tuple[list[Track], list[int]]:
+    """What changed in the folders since `tracks` were made: (new tracks to add, uids of tracks whose files are
+    gone). A folder that is not there at all (a drive unplugged) is left alone: nothing of it is removed."""
+    have = {(os.path.normcase(os.path.abspath(t.path)), round(t.start, 2)) for t in tracks if not t.is_stream}
+    new: list[Track] = []
+    gone: list[int] = []
+    for folder in folders:
+        if not os.path.isdir(folder):
+            continue
+        for t in _folder(folder):
+            k = (os.path.normcase(os.path.abspath(t.path)), round(t.start, 2))
+            if k not in have:
+                have.add(k)
+                new.append(t)
+        for t in tracks:
+            if not t.is_stream and _under(t.path, folder) and not os.path.isfile(t.path):
+                gone.append(t.uid)
+    return stamp(new), gone
