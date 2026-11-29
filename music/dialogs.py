@@ -1031,6 +1031,8 @@ class EffectsDialog(QDialog):
 
 
 def fmt_hours(secs: float) -> str:
+    if secs < 60:
+        return t("s_only", int(secs))
     m = int(secs // 60)
     return t("hm", m // 60, m % 60) if m >= 60 else t("m_only", m)
 

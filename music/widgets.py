@@ -81,16 +81,19 @@ class SeekBar(QWidget):
     def _paint_marks(self, p: QPainter, w: float, h: float):
         if not self.marks or not self.dur:
             return
-        p.setPen(Qt.NoPen)
         c = QColor(style.STAR)
+        line = QColor(c)
+        line.setAlpha(170)
         for m in self.marks:
             x = w * max(0.0, min(1.0, m / self.dur))
+            p.setPen(Qt.NoPen)
+            p.setBrush(line)
+            p.drawRect(QRectF(x - 0.75, 0, 1.5, h))
+            p.setPen(QPen(QColor(style.BG), 1))
             p.setBrush(c)
-            p.drawPolygon([QPointF(x - 4, 0), QPointF(x + 4, 0), QPointF(x, 6)])
-            c2 = QColor(c)
-            c2.setAlpha(150)
-            p.setBrush(c2)
-            p.drawRect(QRectF(x - 0.5, 0, 1, h))
+            p.drawPolygon([QPointF(x - 5.5, 0), QPointF(x + 5.5, 0), QPointF(x + 5.5, 5), QPointF(x, 9),
+                           QPointF(x - 5.5, 5)])
+        p.setPen(Qt.NoPen)
 
     def _paint_ab(self, p: QPainter, w: float, h: float):
         """A (and B): a shaded band between them and a line at each end."""

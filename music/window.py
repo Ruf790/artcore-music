@@ -628,9 +628,9 @@ class MainWindow(QMainWindow):
         self.spectrum.clicked.connect(self.toggle_spectrum)
         self.spectrum.hide()
         lay.addWidget(self.spectrum)
-        for w in (self.meters, self.spectrum):
-            w.setContextMenuPolicy(Qt.CustomContextMenu)
-            w.customContextMenuRequested.connect(self._meters_menu)
+        for mw in (self.meters, self.spectrum):
+            mw.setContextMenuPolicy(Qt.CustomContextMenu)
+            mw.customContextMenuRequested.connect(self._meters_menu)
         self.t_next = QLabel()
         self.t_next.setObjectName("hint")
         self.t_next.setWordWrap(True)
@@ -800,7 +800,7 @@ class MainWindow(QMainWindow):
         self.view.setColumnWidth(COL_ALBUM, 170)
         self.view.setColumnWidth(COL_LEN, 64)
         self.view.setColumnWidth(COL_FAV, 30)
-        self.view.setColumnWidth(COL_RATE, 78)
+        self.view.setColumnWidth(COL_RATE, 100)
         self.view.itemClicked.connect(self._item_clicked)
         cols = self.cfg.get("columns") or []
         if len(cols) == 2:

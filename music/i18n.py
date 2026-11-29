@@ -264,6 +264,7 @@ STRINGS = {
     "st_empty":       ("Пока пусто — послушайте что-нибудь", "Nothing yet — listen to something"),
     "hm":             ("{0} ч {1} мин", "{0} h {1} min"),
     "m_only":         ("{0} мин", "{0} min"),
+    "s_only":         ("{0} с", "{0} s"),
     "spectrum":       ("Спектр", "Spectrum"),
     "spectrum_tip":   ("Спектр того, что звучит. Щелчок — большое окно, правая кнопка — уровни каналов",
                        "The spectrum of what plays. Click: the big window; right click: channel levels"),
