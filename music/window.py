@@ -17,19 +17,27 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, 
 from . import APP_TITLE, AUDIO_EXT, CUE_EXT, PLAYLIST_EXT, VERSION, audio, config, meta, style, themes, winint
 from .engine import Engine
 from .recorder import Recorder
-from .library import Favorites, History
+from .library import Bookmarks, Favorites, History, Stats
 from .i18n import t
-from .playlist import Playlist, Track, expand, fill_tags, is_url, write_m3u
+from .playlist import Playlist, Track, expand, fill_tags, is_url, scan_folders, write_m3u
 from .waveform import Waveforms, key_of
 from . import lyrics as lyrics_mod
 from .widgets import (ChannelMeters, ClickLabel, CoverView, ElideLabel, GroupHead, LevelState, LyricsView, NowPanel, PlaylistView,
-                      RoomMeters, Toast, WaveSeekBar, ctl_button, elide, fmt_time, recolor_buttons, set_btn_icon)
+                      RoomMeters, SpectrumState, SpectrumView, Toast, WaveSeekBar, ctl_button, elide, fmt_time, recolor_buttons, set_btn_icon)
 from . import covercolor
 from .playlist import groups as make_groups
 
-COL_N, COL_TITLE, COL_ARTIST, COL_ALBUM, COL_LEN, COL_FAV = range(6)
-NCOLS = 6
-COL_KEYS = {"n": COL_N, "artist": COL_ARTIST, "album": COL_ALBUM, "len": COL_LEN, "fav": COL_FAV}
+COL_N, COL_TITLE, COL_ARTIST, COL_ALBUM, COL_LEN, COL_FAV, COL_RATE = range(7)
+NCOLS = 7
+COL_KEYS = {"n": COL_N, "artist": COL_ARTIST, "album": COL_ALBUM, "len": COL_LEN, "fav": COL_FAV, "rating": COL_RATE}
+LIBRARY_KINDS = {"favorites": ("favorites", "fa6s.star"), "history": ("history", "fa6s.clock-rotate-left"),
+                 "top": ("tab_top", "fa6s.fire"), "rated": ("tab_rated", "fa6s.ranking-star"),
+                 "forgotten": ("tab_forgotten", "fa6s.hourglass-half")}
+SPEEDS = (0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0)
+
+
+def stars(n: int) -> str:
+    return "★" * n + "☆" * (5 - n) if n else ""
 ROW_PAD = {"compact": 2, "normal": 5, "large": 9}
 SLEEP_MINUTES = (15, 30, 45, 60, 90, 120)
 UID = Qt.UserRole + 1
@@ -53,6 +61,7 @@ def path_tip(tr: Track) -> str:
 class Bridge(QObject):
     tagged = Signal(int)                 # uid whose tags were read
     update = Signal(object, str)         # update check: info or None, error text
+    folders = Signal(object)             # 2.0: [(playlist, new tracks, gone uids)] from the folder watch
     cover = Signal(int, bytes)           # uid, image bytes
 
 
@@ -401,6 +410,63 @@ class LevelsWindow(QDialog):
         self.win._meters_need()
 
 
+class SpectrumWindow(QDialog):
+    """The spectrum big (Shift+V): a hi-fi analyser with the track on top; double-click = full screen."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win, Qt.Window)
+        self.win = win
+        self.setWindowTitle(t("spectrum") + " — " + APP_TITLE)
+        self.setWindowIcon(style.app_icon())
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(4)
+        self.head = QLabel()
+        self.head.setStyleSheet("font-size: 13pt; font-weight: 700;")
+        self.sub = QLabel()
+        self.sub.setObjectName("hint")
+        lay.addWidget(self.head)
+        lay.addWidget(self.sub)
+        self.view = SpectrumView(win.spec, big=True)
+        lay.addWidget(self.view, 1)
+        hint = QLabel(t("spectrum_hint"))
+        hint.setObjectName("hint")
+        lay.addWidget(hint)
+        self.resize(760, 420)
+        win.engine.track_changed.connect(lambda _tr: self.isVisible() and QTimer.singleShot(
+            0, lambda: self.set_head(win.t_title.text(), win.t_artist.text())))
+        win.engine.stream_title.connect(lambda _s: self.isVisible() and QTimer.singleShot(
+            0, lambda: self.set_head(win.t_title.text(), win.t_artist.text())))
+
+    def set_head(self, title: str, sub: str):
+        self.head.setText(title)
+        self.sub.setText(sub)
+
+    def mouseDoubleClickEvent(self, _e):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape and self.isFullScreen():
+            self.showNormal()
+        elif e.key() in (Qt.Key_V, Qt.Key_Escape):
+            self.close()
+        elif e.key() == Qt.Key_F11:
+            self.mouseDoubleClickEvent(None)
+        elif e.key() == Qt.Key_Space:
+            self.win.toggle_pause()
+        else:
+            super().keyPressEvent(e)
+
+    def showEvent(self, e):
+        winint.dark_title_bar(int(self.winId()), style.IS_DARK)
+        super().showEvent(e)
+        self.win._meters_need()
+
+    def closeEvent(self, e):
+        super().closeEvent(e)
+        self.win._meters_need()
+
+
 class MainWindow(QMainWindow):
     SAVE_EVERY_MS = 15000
     UPDATE_EVERY = 24 * 3600
@@ -418,6 +484,11 @@ class MainWindow(QMainWindow):
         self.pl = self.pls[0]                                          # the one shown
         self.favs = Favorites()
         self.history = History()
+        self.bookmarks = Bookmarks()
+        self.stats = Stats()
+        self.spec = SpectrumState()
+        self.spec_win: SpectrumWindow | None = None
+        self._listen = (None, 0.0)                   # (uid, last position) — the seconds really heard
         self.engine = Engine(mpv_module, cfg, self.pl)
         self.engine.queue_changed.connect(self._on_queue)
         self.smtc = None
@@ -439,6 +510,13 @@ class MainWindow(QMainWindow):
         self.bridge = Bridge()
         self.bridge.tagged.connect(self._on_tagged)
         self.bridge.update.connect(self._on_update_result)
+        self.bridge.folders.connect(self._apply_folder_changes)
+        self._watching = False
+        self.folder_timer = QTimer(self)
+        self.folder_timer.setInterval(20000)
+        self.folder_timer.timeout.connect(self._watch_tick)
+        self.folder_timer.start()
+        QTimer.singleShot(4000, self._watch_tick)          # after the session is back
         self.tags = TagReader(self.bridge)
         self.waves = Waveforms(mpv_module)
         self.waves.ready.connect(self._on_wave)
@@ -484,6 +562,7 @@ class MainWindow(QMainWindow):
         self._shortcuts()
         self.engine.set_volume(int(cfg.get("volume", 80)), bool(cfg.get("muted")))
         self._sync_mode_buttons()
+        self._sync_speed()
         self._sync_mute_icon()
         self._show_track(None)
         self._apply_view_options()
@@ -544,6 +623,14 @@ class MainWindow(QMainWindow):
         self.meters.clicked.connect(self.toggle_levels)
         self.meters.hide()
         lay.addWidget(self.meters)
+        self.spectrum = SpectrumView(self.spec)
+        self.spectrum.setToolTip(t("spectrum_tip") + " (Shift+V)")
+        self.spectrum.clicked.connect(self.toggle_spectrum)
+        self.spectrum.hide()
+        lay.addWidget(self.spectrum)
+        for w in (self.meters, self.spectrum):
+            w.setContextMenuPolicy(Qt.CustomContextMenu)
+            w.customContextMenuRequested.connect(self._meters_menu)
         self.t_next = QLabel()
         self.t_next.setObjectName("hint")
         self.t_next.setWordWrap(True)
@@ -589,11 +676,19 @@ class MainWindow(QMainWindow):
     def _meters_need(self):
         """Run the 30 Hz meter timer only while a meter is on screen."""
         playing = self.engine.cur is not None and not self.engine.stopped
-        show_bars = bool(self.cfg.get("meters", True)) and playing
+        under = bool(self.cfg.get("meters", True)) and playing
+        spec_style = self.cfg.get("meters_style", "bars") == "spectrum"
+        show_bars = under and not spec_style
         self.meters.setVisible(show_bars)
+        self.spectrum.setVisible(under and spec_style)
         room = self.levels_win is not None and self.levels_win.isVisible()
+        big = self.spec_win is not None and self.spec_win.isVisible()
+        want_spec = (under and spec_style) or big
+        if bool(self.cfg.get("_spectrum")) != want_spec:     # the band filters run only while a spectrum is shown
+            self.cfg["_spectrum"] = want_spec
+            self.engine.apply_audio()
         live = playing and self.seekbar.live                  # the radio's live wave needs the levels too
-        need = (show_bars and self.isVisible()) or room or live
+        need = (under and self.isVisible()) or room or live or big
         if need and not self.meter_timer.isActive():
             self.meter_timer.start()
         elif not need and self.meter_timer.isActive():
@@ -608,6 +703,12 @@ class MainWindow(QMainWindow):
             self.seekbar.push(v)
             if self.mini is not None and self.mini.isVisible() and self.mini.seek.live:
                 self.mini.seek.push(v)
+        if self.cfg.get("_spectrum"):
+            if self.spec.feed(self.engine.spectrum(), time.monotonic()):
+                if self.spectrum.isVisible():
+                    self.spectrum.update()
+                if self.spec_win is not None and self.spec_win.isVisible():
+                    self.spec_win.view.update()
         if self.levels.feed(lv, time.monotonic()) or not self.levels.ch:
             if self.meters.isVisible():
                 self.meters.update()
@@ -679,7 +780,8 @@ class MainWindow(QMainWindow):
         tabs.addWidget(ctl_button("fa6s.plus", t("new_tab") + " (Ctrl+N)", 14, lambda: self.new_tab()))
         lay.addLayout(tabs)
         self.view = PlaylistView()
-        self.view.setHeaderLabels(["#", t("col_title"), t("col_artist"), t("col_album"), t("col_len"), ""])
+        self.view.setHeaderLabels(["#", t("col_title"), t("col_artist"), t("col_album"), t("col_len"), "",
+                                   t("col_rating")])
         self.view.headerItem().setIcon(COL_FAV, style.icon("fa6s.star", style.MUTED))
         self.view.headerItem().setToolTip(COL_FAV, t("fav") + " (Ctrl+D)")
         hdr = self.view.header()
@@ -690,6 +792,7 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(COL_ALBUM, QHeaderView.Interactive)
         hdr.setSectionResizeMode(COL_LEN, QHeaderView.Fixed)
         hdr.setSectionResizeMode(COL_FAV, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(COL_RATE, QHeaderView.Fixed)
         hdr.setSectionsClickable(True)
         hdr.sectionClicked.connect(self._sort_by_column)
         self.view.setColumnWidth(COL_N, 46)
@@ -697,6 +800,7 @@ class MainWindow(QMainWindow):
         self.view.setColumnWidth(COL_ALBUM, 170)
         self.view.setColumnWidth(COL_LEN, 64)
         self.view.setColumnWidth(COL_FAV, 30)
+        self.view.setColumnWidth(COL_RATE, 78)
         self.view.itemClicked.connect(self._item_clicked)
         cols = self.cfg.get("columns") or []
         if len(cols) == 2:
@@ -776,6 +880,17 @@ class MainWindow(QMainWindow):
         self.b_rec.setStyleSheet("QToolButton { font-weight: 700; padding: 4px 8px; }")
         self.b_rec.hide()
         left.addWidget(self.b_rec)
+        self.b_speed = QToolButton()
+        self.b_speed.setObjectName("ctl")
+        self.b_speed.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.b_speed.setToolTip(t("speed"))
+        self.b_speed.setCursor(Qt.PointingHandCursor)
+        self.b_speed.setFocusPolicy(Qt.NoFocus)
+        self.b_speed.setStyleSheet("QToolButton { font-weight: 700; padding: 4px 8px; }")
+        self.b_speed.clicked.connect(self._speed_menu)
+        left.addWidget(self.b_speed)
+        self.b_mark = ctl_button("fa6s.bookmark", t("bookmarks") + " (Ctrl+K)", 16, self._bookmark_menu)
+        left.addWidget(self.b_mark)
         left.addSpacing(8)
         row.addLayout(left, 1)
         for b in (self.b_shuffle, self.b_stop, self.b_prev, self.b_play, self.b_next, self.b_repeat):
@@ -798,6 +913,7 @@ class MainWindow(QMainWindow):
         right.addWidget(self.l_vol)
         right.addSpacing(6)
         right.addWidget(ctl_button("fa6s.sliders", t("equalizer") + " (E)", 18, self.equalizer_dialog))
+        right.addWidget(ctl_button("fa6s.wand-magic-sparkles", t("effects") + " (Ctrl+E)", 18, self.effects_dialog))
         right.addWidget(ctl_button("mdi6.surround-sound", t("sound") + " (Ctrl+P)", 20, self.sound_dialog))
         right.addWidget(ctl_button("fa6s.clone", t("mini") + " (Ctrl+M)", 17, self.toggle_mini))
         self.b_menu = ctl_button("fa6s.bars", t("menu"), 18, self._main_menu)
@@ -814,6 +930,13 @@ class MainWindow(QMainWindow):
                 s.activated.connect(fn)
         sc("Space", self.toggle_pause)
         sc("B", self.engine.ab_tap)
+        sc("Ctrl+K", self.add_bookmark)
+        sc("Ctrl+E", self.effects_dialog)
+        sc("Ctrl+I", self.stats_dialog)
+        sc("Shift+V", self.toggle_spectrum)
+        for n in range(6):
+            sc(f"Ctrl+{n}", lambda n=n: self.set_rating(self._selected_tracks() or
+                                                        ([self.engine.cur] if self.engine.cur else []), n))
         sc("Ctrl+R", self.record_click)
         step = lambda k: int(self.cfg.get(k, 5))           # noqa: E731
         not_typing = lambda fn: (lambda: None if self.search.hasFocus() else fn())   # noqa: E731
@@ -905,8 +1028,8 @@ class MainWindow(QMainWindow):
                 self.tabbar.setTabIcon(i, style.icon("fa6s.volume-high", style.ACCENT_TEXT))
             elif p.kind == "favorites":
                 self.tabbar.setTabIcon(i, style.icon("fa6s.star", style.STAR))
-            elif p.kind == "history":
-                self.tabbar.setTabIcon(i, style.icon("fa6s.clock-rotate-left", style.MUTED))
+            elif p.kind in LIBRARY_KINDS:
+                self.tabbar.setTabIcon(i, style.icon(LIBRARY_KINDS[p.kind][1], style.MUTED))
             else:
                 self.tabbar.setTabIcon(i, style.icon("fa6s.music", "#00000000"))
             self.tabbar.setTabToolTip(i, f"{p.name} — {t('pl_count', len(p.tracks), fmt_time(sum(x.duration() for x in p.tracks)))}")
@@ -1023,7 +1146,16 @@ class MainWindow(QMainWindow):
 
     # ── favourites, history, queue ────────────────────────────
     def _fill_library(self, p: Playlist):
-        tracks = self.favs.tracks() if p.kind == "favorites" else self.history.tracks()
+        if p.kind == "favorites":
+            tracks = self.favs.tracks()
+        elif p.kind == "top":
+            tracks = [tr for tr, _n, _s in self.stats.top_tracks(100)]
+        elif p.kind == "rated":
+            tracks = self.stats.rated(4)
+        elif p.kind == "forgotten":
+            tracks = self.stats.forgotten(30)
+        else:
+            tracks = self.history.tracks()
         p.clear()
         p.add(tracks)
         self.tags.add([x for x in tracks if not x.tagged])
@@ -1032,7 +1164,7 @@ class MainWindow(QMainWindow):
         """★ Favourites / Recently played as a tab, filled afresh (left alone while it is playing)."""
         i = next((k for k, p in enumerate(self.pls) if p.kind == kind), -1)
         if i < 0:
-            p = self.new_tab(t("favorites") if kind == "favorites" else t("history"), kind, switch=False)
+            p = self.new_tab(t(LIBRARY_KINDS.get(kind, ("history",))[0]), kind, switch=False)
             i = len(self.pls) - 1
         p = self.pls[i]
         if p is not self.engine.pl or self.engine.cur is None:
@@ -1065,6 +1197,18 @@ class MainWindow(QMainWindow):
         self.toast.show_text(t("fav_on") if on else t("fav_off"), 1100)
 
     def _item_clicked(self, it: QTreeWidgetItem, col: int):
+        if col == COL_RATE:
+            tr = self.pl.by_uid(it.data(0, UID))
+            if tr is None or tr.is_stream:
+                return
+            from PySide6.QtGui import QCursor
+            x0 = self.view.header().sectionViewportPosition(COL_RATE)
+            x = self.view.viewport().mapFromGlobal(QCursor.pos()).x() - x0
+            fm = self.view.fontMetrics()
+            star = max(1, fm.horizontalAdvance("★"))
+            n = max(1, min(5, int((x - 4) // star) + 1))
+            self.set_rating([tr], 0 if self.stats.rating(tr) == n else n)
+            return
         if col != COL_FAV:
             return
         tr = self.pl.by_uid(it.data(0, UID))
@@ -1163,6 +1307,12 @@ class MainWindow(QMainWindow):
         fav = self.favs.has(tr)
         it.setIcon(COL_FAV, style.icon("fa6s.star", style.STAR) if fav else style.icon("mdi6.star-outline", style.STAR_OFF))
         it.setToolTip(COL_FAV, t("unfav") if fav else t("fav"))
+        if not tr.is_stream:
+            r = self.stats.rating(tr)
+            it.setText(COL_RATE, stars(r) if r else "☆☆☆☆☆")
+            it.setForeground(COL_RATE, QColor(style.STAR) if r else style.fgc(45))
+            n = self.stats.plays(tr)
+            it.setToolTip(COL_RATE, t("rating_tip") + (" · " + t("plays_n", n) if n else ""))
 
     def _rebuild_list(self):
         self.view.setUpdatesEnabled(False)
@@ -1418,7 +1568,8 @@ class MainWindow(QMainWindow):
     def _header_menu(self, pos):
         m = QMenu(self)
         hidden = set(self.cfg.get("hidden_cols") or [])
-        names = {"n": "#", "artist": t("col_artist"), "album": t("col_album"), "len": t("col_len"), "fav": "★"}
+        names = {"n": "#", "artist": t("col_artist"), "album": t("col_album"), "len": t("col_len"), "fav": "★",
+                 "rating": t("col_rating")}
         grouped = bool(self.cfg.get("groups", True))
         for key, name in names.items():
             a = m.addAction(name)
@@ -1446,8 +1597,14 @@ class MainWindow(QMainWindow):
         self._list_changed()
 
     def _sort_by_column(self, col: int):
-        key = {COL_N: "path", COL_TITLE: "title", COL_ARTIST: "artist", COL_ALBUM: "album", COL_LEN: "length"}[col]
-        self.sort_playlist(key)
+        if col == COL_RATE:
+            self.pl.tracks.sort(key=lambda x: (-self.stats.rating(x), -self.stats.plays(x)))
+            self._rebuild_list()
+            self.engine.requeue()
+            return
+        key = {COL_N: "path", COL_TITLE: "title", COL_ARTIST: "artist", COL_ALBUM: "album", COL_LEN: "length"}.get(col)
+        if key:
+            self.sort_playlist(key)
 
     def sort_playlist(self, key: str):
         self.pl.sort(key)
@@ -1538,6 +1695,14 @@ class MainWindow(QMainWindow):
             m.addAction(style.icon("fa6s.star", style.STAR if not fav else style.MUTED),
                         (t("unfav") if fav else t("fav")) + "\tCtrl+D", self.toggle_fav_selected)
             m.addAction(style.icon("fa6s.pen"), t("edit_tags") + "\tF2", self.edit_tags_selected)
+            if trk is not None and not trk.is_stream:
+                rm = m.addMenu(style.icon("fa6s.ranking-star", style.STAR), t("rating"))
+                cur_r = self.stats.rating(trk)
+                for n in (5, 4, 3, 2, 1, 0):
+                    a = rm.addAction((stars(n) if n else t("rating_none")) + f"\tCtrl+{n}",
+                                     lambda _=False, n=n: self.set_rating(self._selected_tracks(), n))
+                    a.setCheckable(True)
+                    a.setChecked(cur_r == n)
             m.addSeparator()
             m.addAction(style.icon("fa6s.trash-can"), t("remove") + "\tDel", self.remove_selected)
             tr = self.pl.by_uid(uid)
@@ -1559,11 +1724,16 @@ class MainWindow(QMainWindow):
         for key in ("path", "artist", "album", "title", "length"):
             sm.addAction(t("sort_" + key), lambda k=key: self.sort_playlist(k))
         m.addAction(style.icon("fa6s.broom"), t("remove_missing"), self.remove_missing)
+        m.addAction(style.icon("fa6s.clone"), t("remove_dups"), self.remove_duplicates)
+        if self.pl.folders:
+            a = m.addAction(style.icon("fa6s.folder-tree"), t("watch_this", len(self.pl.folders)))
+            a.setToolTip("\n".join(self.pl.folders))
+            a.setEnabled(False)
         m.addAction(style.icon("fa6s.trash-can"), t("clear_pl"), self.clear_playlist)
         cm = m.addMenu(style.icon("fa6s.table-columns"), t("columns"))
         hidden = set(self.cfg.get("hidden_cols") or [])
         for key, name in (("n", "#"), ("artist", t("col_artist")), ("album", t("col_album")), ("len", t("col_len")),
-                          ("fav", "★")):
+                          ("fav", "★"), ("rating", t("col_rating"))):
             a = cm.addAction(name)
             a.setCheckable(True)
             a.setChecked(key not in hidden)
@@ -1630,11 +1800,13 @@ class MainWindow(QMainWindow):
         if not add:
             self.engine.stop()
             self.pl.clear()
+            self.pl.folders = []
         elif self.cfg.get("skip_dups", True):
             tracks = self.pl.without_dups(tracks)
             if not tracks:
                 self.toast.show_text(t("already_in"), 2000)
                 return
+        self.pl.add_folders(paths)
         self.pl.add(tracks, current=self.engine.cur)
         if self.pl.shuffle and not add:
             self.pl.reshuffle(tracks[0])
@@ -1649,6 +1821,8 @@ class MainWindow(QMainWindow):
 
     def add_paths(self, paths: list[str], row: int = -1):
         tracks = expand(paths)
+        if tracks:
+            self.pl.add_folders(paths)
         if tracks and self.cfg.get("skip_dups", True):
             tracks = self.pl.without_dups(tracks)
             if not tracks:
@@ -1823,6 +1997,224 @@ class MainWindow(QMainWindow):
         self._update_next_label()
         self.toast.show_text(t("repeat_" + nxt), 1100)
 
+    # ── 2.0: speed, effects, bookmarks, ratings, statistics, spectrum, folders ──
+    def _sync_speed(self):
+        v = float(self.cfg.get("speed", 1.0))
+        self.b_speed.setText(f"{v:g}×")
+        self.b_speed.setObjectName("ctl" if abs(v - 1.0) < 0.001 else "on")
+        self.b_speed.style().unpolish(self.b_speed)
+        self.b_speed.style().polish(self.b_speed)
+
+    def set_speed(self, v: float, quiet: bool = False):
+        v = self.engine.set_speed(v)
+        self._sync_speed()
+        if not quiet:
+            self.toast.show_text(t("speed_is", f"{v:g}"), 900)
+
+    def _speed_menu(self):
+        m = QMenu(self)
+        cur = float(self.cfg.get("speed", 1.0))
+        for v in SPEEDS:
+            a = m.addAction(f"{v:g}×" + ("  — " + t("speed_normal") if v == 1.0 else ""),
+                            lambda _=False, v=v: self.set_speed(v))
+            a.setCheckable(True)
+            a.setChecked(abs(cur - v) < 0.001)
+        m.addSeparator()
+        m.addAction(style.icon("fa6s.wand-magic-sparkles"), t("effects") + "…\tCtrl+E", self.effects_dialog)
+        m.exec(self.b_speed.mapToGlobal(QPoint(0, -m.sizeHint().height())))
+
+    def effects_dialog(self):
+        from .dialogs import EffectsDialog
+        d = EffectsDialog(self.cfg, self)
+        d.changed.connect(self.apply_audio)
+        d.speed_changed.connect(lambda v: self.set_speed(v, quiet=True))
+        d.exec()
+        config.save(self.cfg)
+
+    def stats_dialog(self):
+        from .dialogs import StatsDialog
+        self.stats.save()
+        d = StatsDialog(self.stats, self)
+        d.open_tab.connect(self.open_library_tab)
+        d.exec()
+        d.deleteLater()
+
+    def _count_listening(self, cur: Track | None, pos: float, dur: float):
+        """Seconds really heard: the step between two positions while playing (a seek is not listening)."""
+        uid, last = self._listen
+        if cur is None or self.engine.stopped or self.engine.paused or uid != cur.uid:
+            self._listen = (cur.uid if cur else None, pos)
+            return
+        step = pos - last
+        speed = float(self.cfg.get("speed", 1.0))
+        if last >= 0 and 0 < step <= 1.5 * max(1.0, speed):
+            if self.stats.listen(cur, step / speed):
+                self._refresh_item(cur.uid)
+        elif last >= 0 and step < -2 and pos < 2:            # started over (repeat one, ⏮): a new play
+            self.stats.start(cur)
+        self._listen = (cur.uid, pos)
+
+    def set_rating(self, tracks: list, n: int):
+        tracks = [x for x in tracks if x is not None and not x.is_stream]
+        if not tracks:
+            return
+        for x in tracks:
+            self.stats.set_rating(x, n)
+            self._refresh_item(x.uid)
+        self.stats.save()
+        self.toast.show_text(t("rated", stars(n)) if n else t("rating_cleared"), 1000)
+
+    def remove_duplicates(self):
+        dups = self.pl.duplicates()
+        if dups:
+            self.pl.remove(dups, self.engine.cur)
+            self._rebuild_list()
+            self.engine.requeue()
+        self.toast.show_text(t("dups_removed", len(dups)))
+
+    # bookmarks
+    def _sync_marks(self, tr: Track | None):
+        marks = [float(b["pos"]) for b in self.bookmarks.for_track(tr)] if tr is not None and not tr.is_stream else []
+        self.seekbar.set_marks(marks)
+        if self.mini is not None:
+            self.mini.seek.set_marks(marks)
+
+    def add_bookmark(self):
+        cur = self.engine.cur
+        if cur is None or cur.is_stream or self.engine.stopped:
+            return
+        pos = self._last_pos[0]
+        self.bookmarks.add(cur, pos)
+        self._sync_marks(cur)
+        self.toast.show_text(t("bookmark_added", fmt_time(pos)), 1200)
+
+    def _bookmark_menu(self):
+        m = QMenu(self)
+        cur = self.engine.cur
+        can = cur is not None and not cur.is_stream and not self.engine.stopped
+        a = m.addAction(style.icon("fa6s.plus"), t("bookmark_add") + "\tCtrl+K", self.add_bookmark)
+        a.setEnabled(can)
+        mine = self.bookmarks.for_track(cur) if can else []
+        if mine:
+            m.addSection(t("bookmarks_here"))
+            for b in mine:
+                m.addAction(style.icon("fa6s.location-dot", style.STAR), fmt_time(float(b["pos"])),
+                            lambda _=False, b=b: self.engine.seek(float(b["pos"])))
+            dm = m.addMenu(style.icon("fa6s.xmark"), t("bookmark_delete"))
+            for b in mine:
+                dm.addAction(fmt_time(float(b["pos"])), lambda _=False, b=b: self._drop_bookmark(b))
+            dm.addSeparator()
+            dm.addAction(t("bookmarks_clear_track"), lambda: (self.bookmarks.clear_track(cur), self._sync_marks(cur)))
+        others = [b for b in self.bookmarks.all() if b not in mine][:25]
+        if others:
+            om = m.addMenu(style.icon("fa6s.bookmark"), t("bookmarks_all", len(self.bookmarks.items)))
+            for b in others:
+                tr = self.bookmarks.track_of(b)
+                label = f"{fmt_time(float(b['pos']))}  ·  {tr.display()}"[:90]
+                om.addAction(label, lambda _=False, b=b: self.open_bookmark(b))
+        if not mine and not others:
+            hint = m.addAction(t("bookmarks_none"))
+            hint.setEnabled(False)
+        m.exec(self.b_mark.mapToGlobal(QPoint(0, -m.sizeHint().height())))
+
+    def _drop_bookmark(self, b: dict):
+        self.bookmarks.remove(b)
+        self._sync_marks(self.engine.cur)
+
+    def open_bookmark(self, b: dict):
+        """Play the bookmark's track from its place: the track of any tab, or added to the shown list."""
+        from .library import key as lib_key
+        want = b.get("key")
+        found = None
+        for p in [self.engine.pl] + [p for p in self.pls if p is not self.engine.pl]:
+            found = next((x for x in p.tracks if lib_key(x) == want), None)
+            if found is not None:
+                if p is not self.engine.pl:
+                    self._set_playing_pl(p, found)
+                break
+        if found is None:
+            tr = self.bookmarks.track_of(b)
+            if "://" not in tr.path and not os.path.isfile(tr.path):
+                self.toast.show_text(t("bookmark_gone"), 2200)
+                return
+            self.pl.add([tr], current=self.engine.cur)
+            self.tags.add([tr])
+            self._rebuild_list()
+            if self.engine.pl is not self.pl:
+                self._set_playing_pl(self.pl, tr)
+            found = tr
+        self.engine.play(found, offset=float(b["pos"]))
+
+    # spectrum
+    def toggle_spectrum(self):
+        if self.spec_win is None:
+            self.spec_win = SpectrumWindow(self)
+        if self.spec_win.isVisible():
+            self.spec_win.close()
+            return
+        self.spec_win.set_head(self.t_title.text(), self.t_artist.text())
+        self.spec_win.show()
+        self.spec_win.raise_()
+        self.spec_win.activateWindow()
+
+    def _meters_menu(self, pos):
+        m = QMenu(self)
+        cur = self.cfg.get("meters_style", "bars")
+        for key in ("bars", "spectrum"):
+            a = m.addAction(t("ms_" + key), lambda _=False, k=key: self._set_meters_style(k))
+            a.setCheckable(True)
+            a.setChecked(cur == key)
+        m.addSeparator()
+        m.addAction(style.icon("fa6s.chart-simple"), t("levels") + "\tV", self.toggle_levels)
+        m.addAction(style.icon("fa6s.chart-column"), t("spectrum") + "\tShift+V", self.toggle_spectrum)
+        m.exec(self.sender().mapToGlobal(pos))
+
+    def _set_meters_style(self, key: str):
+        self.cfg["meters_style"] = key
+        config.save(self.cfg)
+        self._meters_need()
+
+    # folders
+    def _watch_tick(self):
+        """Every 20 s (and when the window comes back): look into the folders of the lists in a thread."""
+        if not self.cfg.get("watch_folders", True) or self._watching:
+            return
+        jobs = [(p, list(p.folders), list(p.tracks)) for p in self.pls if p.folders and not p.kind]
+        if not jobs:
+            return
+        self._watching = True
+
+        def run():
+            out = []
+            for p, folders, tracks in jobs:
+                try:
+                    out.append((p, *scan_folders(folders, tracks)))
+                except Exception:
+                    pass
+            self.bridge.folders.emit(out)
+        threading.Thread(target=run, daemon=True, name="watch-folders").start()
+
+    def _apply_folder_changes(self, changes: list):
+        self._watching = False
+        touched = 0
+        for p, new, gone in changes:
+            if p not in self.pls or (not new and not gone):
+                continue
+            if gone:
+                p.remove(set(gone), self.engine.cur if self.engine.pl is p else None)
+            if new:
+                p.add(p.without_dups(new), current=self.engine.cur if self.engine.pl is p else None)
+                self.tags.add(new)
+            touched += len(new) + len(gone)
+            if p is self.pl:
+                self._rebuild_list()
+            if p is self.engine.pl:
+                self.engine.requeue()
+        if touched:
+            self._tab_icons()
+            self._list_changed()
+            self.toast.show_text(t("folders_synced", touched), 1600)
+
     # ── A-B repeat, recording the radio ───────────────────────
     def _mode_ab_rec(self, tr: Track | None):
         stream = tr is not None and tr.is_stream
@@ -1904,6 +2296,10 @@ class MainWindow(QMainWindow):
 
     # ── engine signals ────────────────────────────────────────
     def _on_track(self, tr: Track | None):
+        if tr is None or self._listen[0] != tr.uid:
+            self.stats.start(tr)
+            self._listen = (tr.uid if tr else None, 0.0 if tr is None else -1.0)
+        self._sync_marks(tr)
         if self.recorder.active and (tr is None or tr.path != self.recorder.url):
             self.recorder.stop()
         self._mode_ab_rec(tr)
@@ -2096,6 +2492,7 @@ class MainWindow(QMainWindow):
     def _on_pos(self, pos: float, dur: float):
         self._last_pos = (pos, dur)
         cur = self.engine.cur
+        self._count_listening(cur, pos, dur)
         if cur is not None and cur.is_stream:
             self.seekbar.set_state(0, 0)
             self.l_pos.setText(fmt_time(pos))
@@ -2396,6 +2793,12 @@ class MainWindow(QMainWindow):
                     lambda: self.open_library_tab("favorites"))
         m.addAction(style.icon("fa6s.clock-rotate-left"), t("history") + "\tCtrl+H",
                     lambda: self.open_library_tab("history"))
+        sm = m.addMenu(style.icon("fa6s.wand-magic"), t("smart"))
+        for kind in ("top", "rated", "forgotten"):
+            sm.addAction(style.icon(LIBRARY_KINDS[kind][1]), t(LIBRARY_KINDS[kind][0]),
+                         lambda k=kind: self.open_library_tab(k))
+        m.addAction(style.icon("fa6s.chart-pie"), t("stats") + "\tCtrl+I", self.stats_dialog)
+        m.addAction(style.icon("fa6s.bookmark"), t("bookmarks") + "\tCtrl+K", self._bookmark_menu)
         if self.engine.queue:
             qm = m.addMenu(style.icon("fa6s.list-ol"), t("queue_n", len(self.engine.queue)))
             for i, tr in enumerate(self.engine.queue[:15]):
@@ -2418,6 +2821,8 @@ class MainWindow(QMainWindow):
         a.triggered.connect(self.toggle_upmix)
         snd.addAction(style.icon("fa6s.volume-high"), t("speaker_test") + "\tCtrl+T", self.speaker_test)
         snd.addAction(style.icon("fa6s.chart-simple"), t("levels") + "\tV", self.toggle_levels)
+        snd.addAction(style.icon("fa6s.chart-column"), t("spectrum") + "\tShift+V", self.toggle_spectrum)
+        snd.addAction(style.icon("fa6s.wand-magic-sparkles"), t("effects") + "\tCtrl+E", self.effects_dialog)
         snd.addAction(style.icon("fa6s.gear"), t("sound_more") + "\tCtrl+P", self.sound_dialog)
         rg = m.addMenu(style.icon("fa6s.scale-balanced"), "ReplayGain")
         g2 = QActionGroup(rg)
@@ -2703,7 +3108,7 @@ class MainWindow(QMainWindow):
         pos, _ = self._last_pos
         self.pl.scroll = self.view.verticalScrollBar().value()
         play_pl = self.engine.pl if self.engine.pl in self.pls else self.pl
-        s = {"tabs": [{"name": p.name, "kind": p.kind, "scroll": p.scroll,
+        s = {"tabs": [{"name": p.name, "kind": p.kind, "scroll": p.scroll, "folders": p.folders,
                        "tracks": [tr.to_dict() for tr in p.tracks] if not p.kind else []} for p in self.pls],
              "view": self.pls.index(self.pl),
              "playing_tab": self.pls.index(play_pl),
@@ -2712,6 +3117,7 @@ class MainWindow(QMainWindow):
              "playing": cur is not None and not self.engine.stopped and not self.engine.paused}
         config.save_session(s)
         self._dirty = False
+        self.stats.save()
 
     def restore_session(self) -> bool:
         if not self.cfg.get("resume", True):
@@ -2727,6 +3133,7 @@ class MainWindow(QMainWindow):
                 continue
             p = self._new_pl(str(d.get("name") or t("playlist")), str(d.get("kind") or ""))
             p.scroll = int(d.get("scroll", 0) or 0)
+            p.folders = [str(f) for f in (d.get("folders") or []) if isinstance(f, str)]
             if p.kind:
                 self._fill_library(p)
             else:
@@ -2897,6 +3304,8 @@ class MainWindow(QMainWindow):
         winint.unregister_media_keys(int(self.winId()), self._hotkeys)
         self.remote.shutdown()
         self.recorder.stop()
+        self.stats.save()
+        self.folder_timer.stop()
         self.engine.shutdown()
         self.sleep_timer.stop()
         if self.tray is not None:

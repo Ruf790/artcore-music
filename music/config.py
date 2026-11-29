@@ -82,6 +82,16 @@ DEFAULTS = {
     "columns":       [],            # playlist column widths
     # 1.8.2
     "sound_exe":     "",            # ArtCoreSound.exe when it is not where the registry says («Open in ArtCore Sound»)
+    # 2.0
+    "speed":         1.0,           # playback speed 0.5–2.0, the pitch stays (scaletempo2)
+    "balance":       0,             # -100 (left) … +100 (right): the front left / right only
+    "mono":          False,         # front left + right mixed to mono
+    "fx_bass":       0,             # bass boost, dB (0 = off)
+    "fx_wide":       0,             # stereo widening, % (stereo files)
+    "fx_reverb":     "off",         # off | room | hall
+    "fx_echo":       False,
+    "meters_style":  "bars",        # under the cover: bars (channel levels) | spectrum
+    "watch_folders": True,          # playlists made from folders follow them (new files in, deleted ones out)
 }
 
 
@@ -151,7 +161,7 @@ def load() -> dict:
         cfg["row_size"] = "normal"
     if not isinstance(cfg.get("hidden_cols"), list):
         cfg["hidden_cols"] = []
-    cfg["hidden_cols"] = [c for c in cfg["hidden_cols"] if c in ("n", "artist", "album", "len", "fav")]
+    cfg["hidden_cols"] = [c for c in cfg["hidden_cols"] if c in ("n", "artist", "album", "len", "fav", "rating")]
     for key, lo, hi in (("seek_step", 1, 60), ("seek_step_big", 5, 600), ("volume_step", 1, 20),
                         ("prev_restart", 0, 30), ("fade_pause", 0, 2000), ("samplerate", 0, 384000),
                         ("remote_port", 1024, 65535)):
@@ -159,6 +169,19 @@ def load() -> dict:
             cfg[key] = max(lo, min(hi, int(cfg.get(key))))
         except (TypeError, ValueError):
             cfg[key] = DEFAULTS[key]
+    for key, lo, hi in (("balance", -100, 100), ("fx_bass", 0, 12), ("fx_wide", 0, 100)):
+        try:
+            cfg[key] = max(lo, min(hi, int(cfg.get(key))))
+        except (TypeError, ValueError):
+            cfg[key] = DEFAULTS[key]
+    try:
+        cfg["speed"] = round(max(0.5, min(2.0, float(cfg.get("speed")))), 2)
+    except (TypeError, ValueError):
+        cfg["speed"] = 1.0
+    if cfg.get("fx_reverb") not in ("off", "room", "hall"):
+        cfg["fx_reverb"] = "off"
+    if cfg.get("meters_style") not in ("bars", "spectrum"):
+        cfg["meters_style"] = "bars"
     if not isinstance(cfg.get("remote_devices"), list):
         cfg["remote_devices"] = []
     return cfg

@@ -59,6 +59,7 @@ class SeekBar(QWidget):
         self.drag = False
         self.thin = thin
         self.ab = (-1.0, -1.0)               # A-B repeat: the looped part is shaded
+        self.marks: list[float] = []         # 2.0: bookmarks of the track (seconds), small flags on the bar
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(10 if thin else 18)
@@ -72,6 +73,24 @@ class SeekBar(QWidget):
     def set_ab(self, a: float, b: float):
         self.ab = (a, b)
         self.update()
+
+    def set_marks(self, marks: list[float]):
+        self.marks = list(marks)
+        self.update()
+
+    def _paint_marks(self, p: QPainter, w: float, h: float):
+        if not self.marks or not self.dur:
+            return
+        p.setPen(Qt.NoPen)
+        c = QColor(style.STAR)
+        for m in self.marks:
+            x = w * max(0.0, min(1.0, m / self.dur))
+            p.setBrush(c)
+            p.drawPolygon([QPointF(x - 4, 0), QPointF(x + 4, 0), QPointF(x, 6)])
+            c2 = QColor(c)
+            c2.setAlpha(150)
+            p.setBrush(c2)
+            p.drawRect(QRectF(x - 0.5, 0, 1, h))
 
     def _paint_ab(self, p: QPainter, w: float, h: float):
         """A (and B): a shaded band between them and a line at each end."""
@@ -113,6 +132,7 @@ class SeekBar(QWidget):
             p.setBrush(QColor("#ffffff") if style.IS_DARK else QColor(style.ACCENT))
             p.drawEllipse(QPointF(x, self.height() / 2), 6, 6)
         self._paint_ab(p, self.width(), self.height())
+        self._paint_marks(p, self.width(), self.height())
         p.end()
 
     def mousePressEvent(self, e):
@@ -307,6 +327,7 @@ class WaveSeekBar(SeekBar):
                 p.setBrush(style.fgc(120))
                 p.drawRect(QRectF(hx, 0, 1, h))
         self._paint_ab(p, w, h)
+        self._paint_marks(p, w, h)
         p.resetTransform()
         if self.dur and hx >= 0:                             # the time under the mouse, in a bubble
             txt = fmt_time(self._sec_at(hx))
@@ -1080,3 +1101,98 @@ class RoomMeters(QWidget):
             p.drawText(QRectF(r.x() - 10, r.y() + 21, r.width() + 20, 14), Qt.AlignCenter,
                        f"{db:.0f} dB" if db > FLOOR_DB + 0.5 else "—")
         p.end()
+
+
+# ── 2.0: the spectrum ────────────────────────────────────────
+SPEC_FLOOR, SPEC_TOP = -66.0, -6.0
+
+
+class SpectrumState:
+    """Smoothed band levels: a bar jumps up at once and falls 40 dB/s; a cap stays 0.6 s, then falls."""
+    FALL, CAP_HOLD, CAP_FALL = 40.0, 0.6, 24.0
+
+    def __init__(self):
+        self.bands: list[float] = []
+        self.caps: list[float] = []
+        self.held: list[float] = []
+        self.last = 0.0
+
+    def feed(self, vals: list[float], now: float) -> bool:
+        dt = min(0.2, now - self.last) if self.last else 0.03
+        self.last = now
+        if vals and len(vals) != len(self.bands):
+            self.bands = [SPEC_FLOOR] * len(vals)
+            self.caps = [SPEC_FLOOR] * len(vals)
+            self.held = [0.0] * len(vals)
+        changed = False
+        for i in range(len(self.bands)):
+            v = vals[i] if i < len(vals) else SPEC_FLOOR - 10
+            old = self.bands[i]
+            self.bands[i] = max(v, old - self.FALL * dt, SPEC_FLOOR)
+            if self.bands[i] >= self.caps[i]:
+                self.caps[i] = self.bands[i]
+                self.held[i] = now
+            elif now - self.held[i] > self.CAP_HOLD:
+                self.caps[i] = max(SPEC_FLOOR, self.caps[i] - self.CAP_FALL * dt, self.bands[i])
+            changed = changed or abs(self.bands[i] - old) > 0.05
+        return changed
+
+    @staticmethod
+    def frac(db: float) -> float:
+        return max(0.0, min(1.0, (db - SPEC_FLOOR) / (SPEC_TOP - SPEC_FLOOR)))
+
+
+class SpectrumView(QWidget):
+    """Bars of the spectrum, low on the left; segmented like a hi-fi analyser in the big window."""
+    clicked = Signal()
+
+    def __init__(self, state: SpectrumState, big: bool = False, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.big = big
+        if not big:
+            self.setFixedHeight(118)
+            self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        if not self.big:
+            p.setPen(QPen(QColor(style.BORDER), 1))
+            p.setBrush(QColor(style.PANEL))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
+        pad = 12.0 if not self.big else 24.0
+        n = len(self.state.bands) or 19
+        gap = 3.0 if not self.big else 6.0
+        bw = max(2.0, (w - 2 * pad - gap * (n - 1)) / n)
+        top, bottom = pad, h - pad
+        g = _meter_gradient(top, bottom)
+        p.setPen(Qt.NoPen)
+        for i in range(n):
+            x = pad + i * (bw + gap)
+            p.setBrush(style.fgc(14))
+            p.drawRoundedRect(QRectF(x, top, bw, bottom - top), 2, 2)
+            if i >= len(self.state.bands):
+                continue
+            fr = SpectrumState.frac(self.state.bands[i])
+            if fr > 0.003:
+                bh = (bottom - top) * fr
+                p.setBrush(g)
+                if self.big:                                  # segments
+                    seg = 7.0
+                    y = bottom
+                    while y - seg > bottom - bh - 0.5:
+                        p.drawRoundedRect(QRectF(x, y - seg + 1.5, bw, seg - 1.5), 1.5, 1.5)
+                        y -= seg
+                else:
+                    p.drawRoundedRect(QRectF(x, bottom - bh, bw, bh), 2, 2)
+            cf = SpectrumState.frac(self.state.caps[i])
+            if cf > 0.003:
+                p.setBrush(style.fgc(220))
+                p.drawRect(QRectF(x, bottom - (bottom - top) * cf - 2, bw, 2))
+        p.end()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()

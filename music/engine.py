@@ -45,6 +45,14 @@ def ab_loops(a: float, b: float, pos: float) -> bool:
     return 0 <= a < b <= pos
 
 
+def clamp_speed(x) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 1.0
+    return round(max(0.5, min(2.0, v)), 2)
+
+
 def fmt_num(x: float) -> str:
     return f"{x:.3f}".rstrip("0").rstrip(".") or "0"
 
@@ -69,6 +77,7 @@ class Deck(QObject):
             replaygain=cfg.get("replaygain", "album") if cfg.get("replaygain") != "off" else "no",
             replaygain_preamp=float(cfg.get("rg_preamp", 0)),
             replaygain_clip="yes" if cfg.get("rg_clip", True) else "no",
+            speed=clamp_speed(cfg.get("speed", 1.0)),
         )
         ao = os.environ.get("ARTCORE_MUSIC_AO")
         if ao:
@@ -87,6 +96,7 @@ class Deck(QObject):
         self.queued: Track | None = None     # what mpv will play after it (gapless)
         self.pending = False                 # a loadfile replace is in flight
         self.af = None
+        self.rate = 0                        # the sample rate the filters see (which spectrum bands fit)
         self.factor = 1.0                    # crossfade gain (linear amplitude)
         self.loaded_at = 0.0
         for name_ in OBSERVED:
@@ -195,7 +205,10 @@ class Deck(QObject):
         ch = int(ap.get("channel-count") or 0)
         if not ch:
             return ""
-        af = audio.build(cfg, ch, str(ap.get("channels") or ""), meter=True)
+        rate = int(ap.get("samplerate") or 0)
+        self.rate = rate
+        af = audio.build(cfg, ch, str(ap.get("channels") or ""), meter=True, rate=rate,
+                         spectrum=bool(cfg.get("_spectrum")))
         if af == self.af:
             return ""
         try:
@@ -442,6 +455,30 @@ class Engine(QObject):
         return sorted(((k, v[0], v[1]) for k, v in out.items()),
                       key=lambda c: audio.METER_ORDER.index(c[0]) if c[0] in audio.METER_ORDER else 99)
 
+    def spectrum(self) -> list[float]:
+        """Band levels (dB, audio.spec_bands of the playing deck) while cfg["_spectrum"] is on; [] otherwise."""
+        if self.stopped or self.paused or not self.cfg.get("_spectrum"):
+            return []
+        d = self.deck
+        k = len(audio.spec_bands(d.rate))
+        vals = audio.parse_spectrum(d.node("af-metadata/spec"), k)
+        f = self.fade
+        if f and f["old"].track is not None:          # crossfade: the louder of the two per band
+            o = audio.parse_spectrum(f["old"].node("af-metadata/spec"), k)
+            vals = [max(a, b) for a, b in zip(vals, o)]
+        return vals
+
+    def set_speed(self, x: float) -> float:
+        v = clamp_speed(x)
+        self.cfg["speed"] = v
+        for d in self.decks:
+            if d.alive:
+                try:
+                    d.m.speed = v
+                except Exception:
+                    pass
+        return v
+
     def track_length(self) -> float:
         t = self.cur
         if t is None:
@@ -590,7 +627,7 @@ class Engine(QObject):
         new.factor = 0.0
         new.set_volume(self.volume, self.muted)
         new.load(nxt)
-        self.fade = {"old": old, "t0": time.monotonic(), "len": length}
+        self.fade = {"old": old, "t0": time.monotonic(), "len": length / clamp_speed(self.cfg.get("speed", 1.0))}
         self.fade_timer.start()
         self._emit_track(nxt)
 
