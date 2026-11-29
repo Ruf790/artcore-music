@@ -228,6 +228,16 @@ def test_internet_radio(qapp, mpvmod, media, data_dir, icy_server, tmp_path):
     assert pump(qapp, 10, lambda: w.engine.icy.startswith("DJ Test"))
     assert w.t_title.text().startswith("DJ Test") and w.t_artist.text() == "Test FM"
     assert w.t_next.text() == "" and not w.seekbar.peaks
+    assert w.b_rec.isVisible() and not w.b_ab.isVisible()
+    # ⏺ by tracks: the station keeps playing while its own connection records
+    os.environ["ARTCORE_MUSIC_REC"] = str(tmp_path / "rec")
+    w.recorder.base = str(tmp_path / "rec")
+    w._rec_start(True)
+    assert pump(qapp, 6, lambda: w.recorder.files >= 2)
+    assert "MB" in w.b_rec.text() and w.b_rec.objectName() == "on"
+    w.record_click()                                               # ⏺ again: stop
+    assert pump(qapp, 3, lambda: not w.recorder.active and w.b_rec.objectName() == "ctl")
+    assert any(f.startswith("DJ Test - Track") for f in os.listdir(tmp_path / "rec" / "Test FM"))
     errors = []
     w.engine.error.connect(errors.append)
     stop()                                                         # the station goes off air
@@ -487,4 +497,34 @@ def test_list_shows_the_playing_track(qapp, mpvmod, media, data_dir):
     pump(qapp, 0.3)
     assert w.view.verticalScrollBar().value() == 0
     w.engine.stop()
+    w.close()
+
+
+def test_ab_repeat(qapp, mpvmod, media, data_dir):
+    w = _win(mpvmod)
+    w.open_paths([os.path.join(media, "Stereo Album")])
+    assert pump(qapp, 3, lambda: w.engine._last_pos[0] > 0.6)
+    assert w.b_ab.isVisible() and not w.b_rec.isVisible()
+    first = w.engine.cur
+    w.engine.seek(0.5)
+    pump(qapp, 0.4)
+    w.engine.ab_tap()                                  # A
+    a = w.engine.ab[0]
+    assert a >= 0 and w.engine.ab[1] < 0 and w.b_ab.text() == "A-"
+    assert pump(qapp, 3, lambda: w.engine._last_pos[0] > a + 1.2)
+    w.engine.ab_tap()                                  # B
+    a, b = w.engine.ab
+    assert b > a and w.seekbar.ab == (a, b) and w.b_ab.objectName() == "on"
+    # it comes back to A instead of going past B
+    pos = []
+    w.engine.position.connect(lambda p, d: pos.append(p))
+    pump(qapp, 4)
+    assert w.engine.cur is first
+    assert max(pos) < b + 0.6 and min(pos[len(pos) // 3:]) < a + 0.6
+    w.engine.ab_tap()                                  # off
+    assert w.engine.ab == (-1.0, -1.0) and w.seekbar.ab == (-1.0, -1.0) and w.b_ab.text() == "A-B"
+    w.next()                                           # a new track clears it too
+    w.engine.ab = (1.0, 2.0)
+    w.next()
+    assert w.engine.ab == (-1.0, -1.0)
     w.close()

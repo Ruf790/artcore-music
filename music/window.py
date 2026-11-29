@@ -11,11 +11,12 @@ from PySide6.QtGui import (QActionGroup, QBrush, QColor, QFont, QKeySequence, QL
                            QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QMainWindow, QTabBar,
-                               QMenu, QMessageBox, QSlider, QSplitter, QSystemTrayIcon, QTreeWidgetItem, QVBoxLayout,
-                               QWidget)
+                               QMenu, QMessageBox, QSlider, QSplitter, QSystemTrayIcon, QToolButton, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
 
 from . import APP_TITLE, AUDIO_EXT, CUE_EXT, PLAYLIST_EXT, VERSION, audio, config, meta, style, themes, winint
 from .engine import Engine
+from .recorder import Recorder
 from .library import Favorites, History
 from .i18n import t
 from .playlist import Playlist, Track, expand, fill_tags, is_url, write_m3u
@@ -429,6 +430,12 @@ class MainWindow(QMainWindow):
         self.engine.finished.connect(self._on_finished)
         self.engine.error.connect(lambda s: self.toast.show_text(t("play_error", s), 3500))
         self.engine.stream_title.connect(self._on_icy)
+        self.engine.ab_changed.connect(self._on_ab)
+        self.recorder = Recorder(os.environ.get("ARTCORE_MUSIC_REC") or None)
+        self.recorder.finished.connect(self._on_rec_done)
+        self.rec_timer = QTimer(self)
+        self.rec_timer.setInterval(500)
+        self.rec_timer.timeout.connect(self._rec_show)
         self.bridge = Bridge()
         self.bridge.tagged.connect(self._on_tagged)
         self.bridge.update.connect(self._on_update_result)
@@ -751,7 +758,25 @@ class MainWindow(QMainWindow):
         self.b_repeat = ctl_button("mdi6.repeat", t("repeat") + " (R)", 20, self.cycle_repeat)
         self.b_stop = ctl_button("fa6s.stop", t("stop"), 18, self.stop)
         left = QHBoxLayout()
+        left.setSpacing(4)
         left.addStretch(1)
+        # A-B repeat (files) and recording (radio): only one of the two is shown
+        self.b_ab = QToolButton()
+        self.b_ab.setObjectName("ctl")
+        self.b_ab.setText("A-B")
+        self.b_ab.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.b_ab.setToolTip(t("ab_tip") + " (B)")
+        self.b_ab.setCursor(Qt.PointingHandCursor)
+        self.b_ab.setFocusPolicy(Qt.NoFocus)
+        self.b_ab.setStyleSheet("QToolButton { font-weight: 700; padding: 4px 8px; }")
+        self.b_ab.clicked.connect(self.engine.ab_tap)
+        left.addWidget(self.b_ab)
+        self.b_rec = ctl_button("fa6s.circle", t("rec_tip") + " (Ctrl+R)", 14, self.record_click)
+        self.b_rec.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.b_rec.setStyleSheet("QToolButton { font-weight: 700; padding: 4px 8px; }")
+        self.b_rec.hide()
+        left.addWidget(self.b_rec)
+        left.addSpacing(8)
         row.addLayout(left, 1)
         for b in (self.b_shuffle, self.b_stop, self.b_prev, self.b_play, self.b_next, self.b_repeat):
             row.addWidget(b)
@@ -788,6 +813,8 @@ class MainWindow(QMainWindow):
                 s.setContext(Qt.WindowShortcut)
                 s.activated.connect(fn)
         sc("Space", self.toggle_pause)
+        sc("B", self.engine.ab_tap)
+        sc("Ctrl+R", self.record_click)
         step = lambda k: int(self.cfg.get(k, 5))           # noqa: E731
         not_typing = lambda fn: (lambda: None if self.search.hasFocus() else fn())   # noqa: E731
         sc("Left", lambda: self.engine.seek_rel(-step("seek_step")))
@@ -1730,6 +1757,8 @@ class MainWindow(QMainWindow):
         self.engine.toggle_pause()
 
     def stop(self):
+        if self.recorder.active:
+            self.recorder.stop()
         self.engine.stop()
         self._refresh_item(self.engine.cur.uid) if self.engine.cur else None
         self._thumb_update()
@@ -1794,6 +1823,72 @@ class MainWindow(QMainWindow):
         self._update_next_label()
         self.toast.show_text(t("repeat_" + nxt), 1100)
 
+    # ── A-B repeat, recording the radio ───────────────────────
+    def _mode_ab_rec(self, tr: Track | None):
+        stream = tr is not None and tr.is_stream
+        self.b_ab.setVisible(not stream)
+        self.b_rec.setVisible(stream)
+
+    def _on_ab(self, a: float, b: float):
+        self.seekbar.set_ab(a, b)
+        if self.mini is not None:
+            self.mini.seek.set_ab(a, b)
+        self.b_ab.setObjectName("on" if a >= 0 else "ctl")
+        self.b_ab.setText("A-B" if a < 0 else ("A-" if b < 0 else "A-B ⟲"))
+        self.b_ab.style().unpolish(self.b_ab)
+        self.b_ab.style().polish(self.b_ab)
+        if a >= 0:
+            self.toast.show_text(t("ab_a", fmt_time(a)) if b < 0 else t("ab_on", fmt_time(a), fmt_time(b)), 1300)
+        elif not self.engine.stopped:
+            self.toast.show_text(t("ab_off"), 900)
+
+    def record_click(self):
+        """⏺: start (one file / by tracks — a small menu) or stop."""
+        if self.recorder.active:
+            self.recorder.stop()
+            return
+        cur = self.engine.cur
+        if cur is None or not cur.is_stream or self.engine.stopped:
+            return
+        m = QMenu(self)
+        m.addAction(style.icon("fa6s.file-audio"), t("rec_single"), lambda: self._rec_start(False))
+        m.addAction(style.icon("fa6s.list-ul"), t("rec_tracks"), lambda: self._rec_start(True))
+        m.addSeparator()
+        hint = m.addAction(t("rec_hint"))
+        hint.setEnabled(False)
+        m.exec(self.b_rec.mapToGlobal(QPoint(0, -m.sizeHint().height())))
+
+    def _rec_start(self, per_track: bool):
+        cur = self.engine.cur
+        if cur is None or not cur.is_stream:
+            return
+        self.recorder.start(cur.path, cur.display_title(), per_track)
+        self.rec_timer.start()
+        self._rec_show()
+
+    def _rec_show(self):
+        r = self.recorder
+        on = r.active
+        set_btn_icon(self.b_rec, "fa6s.circle" if not on else "fa6s.stop")
+        self.b_rec.setObjectName("on" if on else "ctl")
+        if on:
+            secs = time.monotonic() - r.started
+            self.b_rec.setText(f"{fmt_time(secs)} · {r.bytes / 1048576:.1f} MB")
+            self.b_rec.setToolTip(t("rec_now", r.file or "…", r.folder) + " · Ctrl+R")
+        else:
+            self.b_rec.setText(t("rec"))
+            self.b_rec.setToolTip(t("rec_tip") + " (Ctrl+R)")
+            self.rec_timer.stop()
+        self.b_rec.style().unpolish(self.b_rec)
+        self.b_rec.style().polish(self.b_rec)
+
+    def _on_rec_done(self, files: int, folder: str, err: str):
+        self._rec_show()
+        if files:
+            self.toast.show_text(t("rec_saved", files, folder), 5000)
+        elif err:
+            self.toast.show_text(t("rec_failed", err), 5000)
+
     def _sync_mode_buttons(self):
         self.b_shuffle.setObjectName("on" if self.engine.pl.shuffle else "ctl")
         rep = self.engine.pl.repeat
@@ -1809,6 +1904,9 @@ class MainWindow(QMainWindow):
 
     # ── engine signals ────────────────────────────────────────
     def _on_track(self, tr: Track | None):
+        if self.recorder.active and (tr is None or tr.path != self.recorder.url):
+            self.recorder.stop()
+        self._mode_ab_rec(tr)
         prev_uid = getattr(self, "_shown_uid", None)
         self._shown_uid = tr.uid if tr else None
         if prev_uid is not None:
@@ -2798,6 +2896,7 @@ class MainWindow(QMainWindow):
         self.waves.stop()
         winint.unregister_media_keys(int(self.winId()), self._hotkeys)
         self.remote.shutdown()
+        self.recorder.stop()
         self.engine.shutdown()
         self.sleep_timer.stop()
         if self.tray is not None:

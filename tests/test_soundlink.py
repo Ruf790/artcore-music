@@ -122,13 +122,13 @@ def test_track_menu_and_not_found(qapp, mpvmod, media, data_dir, monkeypatch, tm
     w.close()
 
 
-def test_version_182():
+def test_version_190():
     from music import VERSION, VERSION_TUPLE
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    assert VERSION == "1.8.2" and VERSION_TUPLE == (1, 8, 2, 0)
-    assert '#define AppVersion   "1.8.2"' in open(os.path.join(root, "setup.iss"), encoding="utf-8-sig").read()
+    assert VERSION == "1.9.0" and VERSION_TUPLE == (1, 9, 0, 0)
+    assert '#define AppVersion   "1.9.0"' in open(os.path.join(root, "setup.iss"), encoding="utf-8-sig").read()
     vi = open(os.path.join(root, "version_info.txt"), encoding="utf-8").read()
-    assert "(1, 8, 2, 0)" in vi and "'1.8.2'" in vi
+    assert "(1, 9, 0, 0)" in vi and "'1.9.0'" in vi
 
 
 def test_strings():

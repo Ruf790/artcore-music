@@ -58,6 +58,7 @@ class SeekBar(QWidget):
         self.hover = -1.0
         self.drag = False
         self.thin = thin
+        self.ab = (-1.0, -1.0)               # A-B repeat: the looped part is shaded
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(10 if thin else 18)
@@ -67,6 +68,27 @@ class SeekBar(QWidget):
             return
         self.pos_, self.dur = pos, dur
         self.update()
+
+    def set_ab(self, a: float, b: float):
+        self.ab = (a, b)
+        self.update()
+
+    def _paint_ab(self, p: QPainter, w: float, h: float):
+        """A (and B): a shaded band between them and a line at each end."""
+        a, b = self.ab
+        if a < 0 or not self.dur:
+            return
+        xa = w * min(1.0, a / self.dur)
+        p.setPen(Qt.NoPen)
+        if b >= 0:
+            xb = w * min(1.0, b / self.dur)
+            band = QColor(style.ACCENT)
+            band.setAlpha(55)
+            p.setBrush(band)
+            p.drawRect(QRectF(xa, 0, max(1.0, xb - xa), h))
+        p.setBrush(QColor(style.ACCENT))
+        for x in ([xa] if b < 0 else [xa, w * min(1.0, b / self.dur)]):
+            p.drawRect(QRectF(max(0.0, min(w - 2, x - 1)), 0, 2, h))
 
     def _sec_at(self, x: float) -> float:
         return max(0.0, min(1.0, x / max(1, self.width()))) * self.dur
@@ -90,6 +112,7 @@ class SeekBar(QWidget):
             x = self.width() * frac
             p.setBrush(QColor("#ffffff") if style.IS_DARK else QColor(style.ACCENT))
             p.drawEllipse(QPointF(x, self.height() / 2), 6, 6)
+        self._paint_ab(p, self.width(), self.height())
         p.end()
 
     def mousePressEvent(self, e):
@@ -283,6 +306,7 @@ class WaveSeekBar(SeekBar):
             if hx >= 0:
                 p.setBrush(style.fgc(120))
                 p.drawRect(QRectF(hx, 0, 1, h))
+        self._paint_ab(p, w, h)
         p.resetTransform()
         if self.dur and hx >= 0:                             # the time under the mouse, in a bubble
             txt = fmt_time(self._sec_at(hx))
