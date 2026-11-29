@@ -636,7 +636,7 @@ KEYS = [
     ("Ctrl + B / H", "k_library"), ("F2", "k_tags"), ("L", "k_lyrics"), ("V", "k_levels"), ("Ctrl + L", "k_load_pl"),
     ("Ctrl + S", "k_save_pl"), ("Ctrl + ,", "k_settings"), ("⏮ ⏯ ⏭ ⏹", "k_media"), ("F1", "k_keys"),
     ("B", "k_ab"), ("Ctrl + R", "k_rec"), ("Ctrl + K", "k_bookmark"), ("Ctrl + 1…5 / 0", "k_rating"),
-    ("Ctrl + E", "k_effects"), ("Ctrl + I", "k_stats"), ("Shift + V", "k_spectrum"),
+    ("Ctrl + E", "k_effects"), ("F5", "k_refresh"), ("Ctrl + I", "k_stats"), ("Shift + V", "k_spectrum"),
 ]
 
 

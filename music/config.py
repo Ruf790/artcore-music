@@ -91,7 +91,7 @@ DEFAULTS = {
     "fx_reverb":     "off",         # off | room | hall
     "fx_echo":       False,
     "meters_style":  "bars",        # under the cover: bars (channel levels) | spectrum
-    "watch_folders": True,          # playlists made from folders follow them (new files in, deleted ones out)
+    "watch_folders": True,          # playlists made from folders are updated from them at the start (F5 by hand)
 }
 
 
