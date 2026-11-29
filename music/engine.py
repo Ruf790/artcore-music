@@ -31,6 +31,20 @@ def _mpv_version(m) -> tuple[int, int]:
         return (0, 40)
 
 
+def ab_next(a: float, b: float, pos: float) -> tuple[float, float]:
+    """The A-B button: off → A here → A-B (B here) → off. A B at A or before it turns the loop off."""
+    if a < 0:
+        return max(0.0, pos), -1.0
+    if b < 0:
+        return (a, pos) if pos > a + 0.5 else (-1.0, -1.0)
+    return -1.0, -1.0
+
+
+def ab_loops(a: float, b: float, pos: float) -> bool:
+    """Time to jump back to A."""
+    return 0 <= a < b <= pos
+
+
 def fmt_num(x: float) -> str:
     return f"{x:.3f}".rstrip("0").rstrip(".") or "0"
 
@@ -220,6 +234,7 @@ class Engine(QObject):
     error = Signal(str)
     stream_title = Signal(str)                # internet radio: what is on air now (ICY), "" = unknown
     queue_changed = Signal()                  # the "play next" queue changed
+    ab_changed = Signal(float, float)         # A-B repeat: A, B in seconds of the track (-1 = not set)
 
     TICK_MS = 40
 
@@ -244,6 +259,7 @@ class Engine(QObject):
         self._errors = 0
         self._last_pos = (0.0, 0.0)
         self._seek_guard = 0.0
+        self.ab = (-1.0, -1.0)                # A-B repeat inside the current track
         self._wire(self.decks[0])
         self.fade_timer = QTimer(self)
         self.fade_timer.setInterval(self.TICK_MS)
@@ -362,6 +378,7 @@ class Engine(QObject):
     def stop(self):
         self._pfade_cancel()
         self._end_fade()
+        self.ab_clear()
         for d in self.decks:
             d.stop()
         self.stopped = True
@@ -384,6 +401,18 @@ class Engine(QObject):
         except Exception:
             pass
         self.position.emit(sec, dur)
+
+    def ab_tap(self):
+        """A, then B (the part loops), then off. Not for radio."""
+        if self.cur is None or self.cur.is_stream or self.stopped:
+            return
+        self.ab = ab_next(*self.ab, self._last_pos[0])
+        self.ab_changed.emit(*self.ab)
+
+    def ab_clear(self):
+        if self.ab != (-1.0, -1.0):
+            self.ab = (-1.0, -1.0)
+            self.ab_changed.emit(*self.ab)
 
     def seek_rel(self, delta: float):
         pos, _ = self._last_pos
@@ -524,6 +553,7 @@ class Engine(QObject):
         return next((i + 1 for i, x in enumerate(self.queue) if x is t), 0)
 
     def _emit_track(self, tr: Track):
+        self.ab_clear()
         if self.queue and tr is self.queue[0]:
             self.queue.pop(0)
             self._from_queue = True
@@ -701,6 +731,12 @@ class Engine(QObject):
         self._last_pos = (max(0.0, rel), dur)
         self.position.emit(max(0.0, rel), dur)
         if self.stopped or self.fade or time.monotonic() < self._seek_guard:
+            return
+        a, b = self.ab
+        if ab_loops(a, b, rel):                        # A-B repeat: back to A (no CUE end / crossfade meanwhile)
+            self.seek(a)
+            return
+        if a >= 0 and b >= 0 and rel < b:
             return
         # the end of a CUE range
         if t.end is not None and p >= t.end - 0.02:
