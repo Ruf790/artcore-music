@@ -402,6 +402,7 @@ class Playlist:
         self._gone_at = 0                    # where the playing track was when it got removed
         self._map: dict[int, Track] = {}     # uid → track
         self.folders: list[str] = []         # 2.0: folders this list was made from — it follows them
+        self.dropped: set[tuple] = set()     # 2.0.1: files of those folders the user took out of the list
 
     # ── lookups
     def index_of(self, t: Track | None) -> int:
@@ -446,6 +447,25 @@ class Playlist:
                 a = os.path.abspath(p)
                 if not any(os.path.normcase(a) == os.path.normcase(f) for f in self.folders):
                     self.folders.append(a)
+
+    def take_out(self, uids: set[int], current: Track | None = None):
+        """Removed by the user: such tracks do not come back from the folders, and a folder with nothing left
+        in the list is no longer followed. Adding the files or the folder again brings them back."""
+        gone = [t for t in self.tracks if t.uid in uids]
+        self.remove(uids, current)
+        if self.folders:
+            self.dropped.update(track_key(t) for t in gone if not t.is_stream)
+            self.forget_empty_folders()
+
+    def forget_empty_folders(self):
+        files = [t.path for t in self.tracks if not t.is_stream]
+        self.folders = [f for f in self.folders if any(_under(p, f) for p in files)]
+        self.dropped = {k for k in self.dropped if any(_under(k[0], f) for f in self.folders)}
+
+    def wanted(self, new: list[Track]) -> list[Track]:
+        """Of the files found in the folders: those still followed and not taken out — the list may have been
+        cleared or changed while the folders were being read."""
+        return [t for t in new if track_key(t) not in self.dropped and any(_under(t.path, f) for f in self.folders)]
 
     def _seq(self) -> list[Track]:
         if not self.shuffle:
@@ -509,6 +529,8 @@ class Playlist:
         else:
             self.tracks[at:at] = new
         self._map.update({t.uid: t for t in new})
+        if self.dropped:
+            self.dropped.difference_update(track_key(t) for t in new)
         if self.shuffle:                          # new tracks go to random places after the current one
             import random
             cur = self._order.index(current.uid) + 1 if current is not None and current.uid in self._order else 0
@@ -533,6 +555,8 @@ class Playlist:
         self._order = []
         self._gone_at = 0
         self._map = {}
+        self.folders = []                    # an emptied list follows nothing
+        self.dropped = set()
 
     def sort(self, key: str):
         keys = {
@@ -558,17 +582,21 @@ def _under(path: str, folder: str) -> bool:
     return p == f or p.startswith(f.rstrip("\\/") + os.sep)
 
 
+def track_key(t: Track) -> tuple:
+    return (os.path.normcase(os.path.abspath(t.path)), round(t.start, 2))
+
+
 def scan_folders(folders: list[str], tracks: list[Track]) -> tuple[list[Track], list[int]]:
     """What changed in the folders since `tracks` were made: (new tracks to add, uids of tracks whose files are
     gone). A folder that is not there at all (a drive unplugged) is left alone: nothing of it is removed."""
-    have = {(os.path.normcase(os.path.abspath(t.path)), round(t.start, 2)) for t in tracks if not t.is_stream}
+    have = {track_key(t) for t in tracks if not t.is_stream}
     new: list[Track] = []
     gone: list[int] = []
     for folder in folders:
         if not os.path.isdir(folder):
             continue
         for t in _folder(folder):
-            k = (os.path.normcase(os.path.abspath(t.path)), round(t.start, 2))
+            k = track_key(t)
             if k not in have:
                 have.add(k)
                 new.append(t)

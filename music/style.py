@@ -215,87 +215,117 @@ def icon(name: str, color: str | None = None):
     return ic
 
 
+def _note_path() -> QPainterPath:
+    """A pair of beamed eighth notes as one outline, about 125 × 135 around (0, 0)."""
+    from PySide6.QtGui import QTransform
+    path = QPainterPath()
+    path.setFillRule(Qt.WindingFill)
+    for x, y in ((-36, 42), (38, 26)):
+        head = QPainterPath()
+        head.addEllipse(QRectF(-25, -18.5, 50, 37))
+        path = path.united(QTransform().translate(x, y).rotate(-22).map(head))
+    for x, top, bottom in ((-26, -48, 40), (48, -64, 24)):
+        stem = QPainterPath()
+        stem.addRoundedRect(QRectF(x, top, 13, bottom - top), 2, 2)
+        path = path.united(stem)
+    beam = QPainterPath()
+    beam.moveTo(-26, -46)
+    beam.quadTo(-26, -53, -19, -54.5)
+    beam.lineTo(53, -70)
+    beam.quadTo(61, -71, 61, -63)
+    beam.lineTo(61, -38)
+    beam.lineTo(-26, -20)
+    beam.closeSubpath()
+    return path.united(beam)
+
+
 def app_icon_pixmap(size: int = 256) -> QPixmap:
-    """A rounded square, blue → purple → pink with a gloss on top, a white pair of eighth notes with a soft
-    shadow and, from 32 px up, a sound wave under it (the seek bar of the player)."""
-    from PySide6.QtGui import QPen
+    """A vinyl record with a pink label and white notes on the ArtCore tile (blue → purple → pink). Below 32 px
+    the record would be a blur: only the notes stay there, large."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QBrush, QConicalGradient, QPen, QRadialGradient, QTransform
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    s = size / 256.0
-    r = QRectF(8 * s, 8 * s, 240 * s, 240 * s)
+    p.scale(size / 256, size / 256)                      # everything below is in 256 × 256
+    small = size < 32
+    r = QRectF(2, 2, 252, 252) if small else QRectF(8, 6, 240, 240)
 
     def tile(rect: QRectF) -> QPainterPath:
         path = QPainterPath()
         path.addRoundedRect(rect, rect.width() * 0.235, rect.height() * 0.235)
         return path
 
+    def gradient(a, b, *stops) -> QLinearGradient:
+        g = QLinearGradient(a, b)
+        for at, color in stops:
+            g.setColorAt(at, QColor(color))
+        return g
+
     p.setPen(Qt.NoPen)
-    if size >= 32:                                       # a soft shadow under the tile
+    if not small:                                        # a soft shadow under the tile
         for i, a in enumerate((26, 18, 10)):
             p.setBrush(QColor(0, 0, 0, a))
-            p.drawPath(tile(r.translated(0, (3 + i * 2) * s)))
-    body = tile(r)
-    g = QLinearGradient(r.topLeft(), r.bottomRight())
-    g.setColorAt(0, QColor("#1f6bff"))
-    g.setColorAt(0.55, QColor("#7a3cf0"))
-    g.setColorAt(1, QColor("#e83e8c"))
-    p.setBrush(g)
-    p.drawPath(body)
-    p.save()                                             # the gloss
-    p.setClipPath(body)
-    gl = QLinearGradient(0, r.top(), 0, r.top() + r.height() * 0.55)
-    gl.setColorAt(0, QColor(255, 255, 255, 70))
-    gl.setColorAt(1, QColor(255, 255, 255, 0))
-    p.setBrush(gl)
-    p.drawEllipse(QRectF(r.left() - 40 * s, r.top() - 150 * s, r.width() + 80 * s, 260 * s))
-    p.restore()
-    if size >= 32:
+            p.drawPath(tile(r.translated(0, 3 + i * 2)))
+    p.setBrush(gradient(r.topLeft(), r.bottomRight(), (0, "#2f8bff"), (0.5, "#7b3ff2"), (1, "#ff3d8b")))
+    p.drawPath(tile(r))
+    light = QRadialGradient(QPointF(60, 30), 190)        # light from the upper left
+    light.setColorAt(0, QColor(255, 255, 255, 70))
+    light.setColorAt(1, QColor(255, 255, 255, 0))
+    p.setBrush(light)
+    p.drawPath(tile(r))
+    notes = _note_path()
+    if small:
+        p.setBrush(QColor("#ffffff"))
+        p.drawPath(QTransform().translate(119, 135).scale(1.42, 1.42).map(notes))
+        p.end()
+        return pm
+
+    edge = gradient(r.topLeft(), r.bottomLeft(), (0, QColor(255, 255, 255, 120)), (0.5, QColor(255, 255, 255, 20)),
+                    (1, QColor(255, 255, 255, 35)))
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QBrush(edge), 2))
+    p.drawPath(tile(r.adjusted(1, 1, -1, -1)))
+    p.setPen(Qt.NoPen)
+
+    c = r.center()
+    big, label = 101, 62
+    p.setBrush(QColor(0, 0, 0, 18))                      # the record's shadow
+    for i in range(4):
+        p.drawEllipse(c + QPointF(0, 5), big + i * 2, big + i * 2)
+    vinyl = QRadialGradient(c, big)
+    vinyl.setColorAt(0, QColor("#2b2b3a"))
+    vinyl.setColorAt(0.85, QColor("#15151f"))
+    vinyl.setColorAt(1, QColor("#07070c"))
+    p.setBrush(vinyl)
+    p.drawEllipse(c, big, big)
+    if size >= 48:                                       # the grooves
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 50), max(1.0, 2 * s)))
-        p.drawPath(tile(r.adjusted(1.5 * s, 1.5 * s, -1.5 * s, -1.5 * s)))
+        for i in range(6):
+            rad = big * (0.95 - i * 0.053)
+            p.setPen(QPen(QColor(255, 255, 255, 26 if i % 3 else 48), 1))
+            p.drawEllipse(c, rad, rad)
         p.setPen(Qt.NoPen)
-    wave = size >= 32
-    cx, cy, k = (122, 112, 1.0) if wave else (124, 128, 1.12)
-
-    def notes(color: QColor, dy: float = 0.0):
-        p.save()
-        p.translate(cx * s, (cy + dy) * s)
-        p.scale(k * s, k * s)
-        p.setBrush(color)
-        for hx, hy in ((-46, 44), (40, 30)):
-            p.save()
-            p.translate(hx, hy)
-            p.rotate(-24)
-            p.drawEllipse(QRectF(-24, -17, 48, 34))
-            p.restore()
-        p.drawRoundedRect(QRectF(-32, -62, 11, 106), 3, 3)
-        p.drawRoundedRect(QRectF(54, -76, 11, 106), 3, 3)
-        beam = QPainterPath()
-        beam.moveTo(-32, -62)
-        beam.lineTo(65, -86)
-        beam.lineTo(65, -58)
-        beam.lineTo(-32, -34)
-        beam.closeSubpath()
-        p.drawPath(beam)
-        p.restore()
-
-    if size >= 24:
-        notes(QColor(0, 0, 0, 55), 5)
-    notes(QColor("#ffffff"))
-    if wave:
-        for i, h in enumerate((0.35, 0.6, 0.9, 0.55, 1.0, 0.7, 0.45, 0.8, 0.5, 0.3)):
-            hh = 34 * h
-            p.setBrush(QColor(255, 255, 255, 200 if i < 5 else 120))
-            p.drawRoundedRect(QRectF((62 + i * 14) * s, (208 - hh / 2) * s, 7 * s, hh * s), 3.5 * s, 3.5 * s)
+    sheen = QConicalGradient(c, 20)                      # two reflections across the grooves
+    for at, color in ((0, (140, 190, 255, 0)), (0.06, (140, 190, 255, 120)), (0.12, (140, 190, 255, 0)),
+                      (0.5, (255, 150, 220, 0)), (0.56, (255, 150, 220, 120)), (0.62, (255, 150, 220, 0)),
+                      (1, (140, 190, 255, 0))):
+        sheen.setColorAt(at, QColor(*color))
+    p.setBrush(sheen)
+    p.drawEllipse(c, big, big)
+    p.setBrush(gradient(c - QPointF(48, 58), c + QPointF(52, 62), (0, "#ff7ab8"), (1, "#ff2d6f")))
+    p.drawEllipse(c, label, label)
+    k = 0.72 if size < 48 else 0.64
+    p.setBrush(QColor("#ffffff"))
+    p.drawPath(QTransform().translate(c.x() - 5, c.y() + 5 * k).scale(k, k).map(notes))
     p.end()
     return pm
 
 
 def app_icon() -> QIcon:
     ic = QIcon()
-    for n in (16, 20, 24, 32, 48, 64, 128, 256):
+    for n in (16, 20, 24, 32, 40, 48, 64, 128, 256):
         ic.addPixmap(app_icon_pixmap(n))
     return ic
 

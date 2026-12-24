@@ -1618,7 +1618,7 @@ class MainWindow(QMainWindow):
             return
         row = min(self.view.indexOfTopLevelItem(self.items[u]) for u in uids if u in self.items)
         gone = [tr for tr in self.pl.tracks if tr.uid in uids]
-        self.pl.remove(uids, self.engine.cur)
+        self.pl.take_out(uids, self.engine.cur)
         if any(self.engine.queue_pos(tr) for tr in gone):
             self.engine.dequeue(gone)
         for u in uids:
@@ -1798,7 +1798,6 @@ class MainWindow(QMainWindow):
         if not add:
             self.engine.stop()
             self.pl.clear()
-            self.pl.folders = []
         elif self.cfg.get("skip_dups", True):
             tracks = self.pl.without_dups(tracks)
             if not tracks:
@@ -2201,12 +2200,16 @@ class MainWindow(QMainWindow):
         self._watching = False
         added = removed = 0
         for p, new, gone in changes:
-            if p not in self.pls or (not new and not gone):
+            if p not in self.pls:
+                continue
+            new = p.without_dups(p.wanted(new))            # the list may have been cleared while the folders were read
+            gone = [u for u in gone if p.by_uid(u) is not None]
+            if not new and not gone:
                 continue
             if gone:
                 p.remove(set(gone), self.engine.cur if self.engine.pl is p else None)
             if new:
-                p.add(p.without_dups(new), current=self.engine.cur if self.engine.pl is p else None)
+                p.add(new, current=self.engine.cur if self.engine.pl is p else None)
                 self.tags.add(new)
             added += len(new)
             removed += len(gone)
@@ -3118,6 +3121,7 @@ class MainWindow(QMainWindow):
         self.pl.scroll = self.view.verticalScrollBar().value()
         play_pl = self.engine.pl if self.engine.pl in self.pls else self.pl
         s = {"tabs": [{"name": p.name, "kind": p.kind, "scroll": p.scroll, "folders": p.folders,
+                       "dropped": [list(k) for k in sorted(p.dropped)],
                        "tracks": [tr.to_dict() for tr in p.tracks] if not p.kind else []} for p in self.pls],
              "view": self.pls.index(self.pl),
              "playing_tab": self.pls.index(play_pl),
@@ -3147,6 +3151,9 @@ class MainWindow(QMainWindow):
                 self._fill_library(p)
             else:
                 p.add([Track.from_dict(x) for x in d.get("tracks", []) if isinstance(x, dict) and x.get("path")])
+                p.dropped = {(str(k[0]), float(k[1])) for k in (d.get("dropped") or [])}
+                if "dropped" not in d:             # saved by 2.0.0: it kept following the folders of cleared lists
+                    p.forget_empty_folders()
             pls.append(p)
         if not pls or not any(p.tracks for p in pls) and len(pls) == 1:
             return False

@@ -269,3 +269,75 @@ def test_folders_checked_once_at_the_start(qapp, mpvmod, media, data_dir, tmp_pa
     pump(qapp, 3)
     assert not any(x.path.endswith("zz even later.mp3") for x in w2.pl.tracks)   # no timer picks it up
     w2.close()
+
+
+def _radio(monkeypatch, w):
+    monkeypatch.setattr(w.engine, "play", lambda *a, **k: None)          # no network here
+    w.add_paths(["http://radio.example.com/live"])
+
+
+@pytest.mark.parametrize("how", ["clear", "close_tab", "delete"])
+def test_cleared_playlist_forgets_its_folder(qapp, mpvmod, media, data_dir, tmp_path, monkeypatch, how):
+    """2.0.1: the playlist of D:\\mp3 was removed, a radio station added — and the music came back."""
+    d = tmp_path / "mp3"
+    shutil.copytree(os.path.join(media, "Stereo Album"), d)
+    w = _win(mpvmod, confirm_clear=False)
+    w.open_paths([str(d)], play=False)
+    assert w.pl.folders and len(w.pl.tracks) == 3
+    if how == "clear":
+        w.clear_playlist()
+    elif how == "close_tab":
+        w.close_tab(0)                                         # the last tab is cleared, not closed
+    else:
+        w.view.selectAll()
+        w.remove_selected()
+    assert not w.pl.tracks and not w.pl.folders
+    _radio(monkeypatch, w)
+    w.refresh_folders(start=True)
+    pump(qapp, 1)
+    assert [x.path for x in w.pl.tracks] == ["http://radio.example.com/live"]
+    w.close()
+
+
+def test_cleared_while_the_folders_are_read(qapp, mpvmod, media, data_dir, tmp_path, monkeypatch):
+    from music.playlist import scan_folders
+    d = tmp_path / "mp3"
+    shutil.copytree(os.path.join(media, "Stereo Album"), d)
+    w = _win(mpvmod, confirm_clear=False)
+    w.open_paths([str(d)], play=False)
+    late = (w.pl, *scan_folders([str(d)], []))                  # the thread found everything …
+    w.clear_playlist()                                          # … and meanwhile the list was cleared
+    _radio(monkeypatch, w)
+    w._apply_folder_changes(([late], False))
+    assert len(w.pl.tracks) == 1 and w.pl.tracks[0].is_stream
+    w.close()
+
+
+def test_a_removed_track_stays_removed(qapp, mpvmod, media, data_dir, tmp_path):
+    d = tmp_path / "mp3"
+    shutil.copytree(os.path.join(media, "Stereo Album"), d)
+    w = _win(mpvmod, confirm_clear=False)
+    w.open_paths([str(d)], play=False)
+    out = w.pl.tracks[1]
+    w.items[out.uid].setSelected(True)
+    w.remove_selected()
+    w.save_session()
+    w.close()
+    w2 = _win(mpvmod, confirm_clear=False)
+    w2.restore_session()
+    w2.refresh_folders()
+    assert pump(qapp, 5, lambda: not w2._watching)
+    assert len(w2.pl.tracks) == 2 and w2.pl.folders == [str(d)]
+    w2.add_paths([str(d)])                                      # the folder added again: everything is back
+    assert len(w2.pl.tracks) == 3 and not w2.pl.dropped
+    w2.close()
+
+
+def test_session_of_2_0_0_with_a_cleared_folder(qapp, mpvmod, media, data_dir):
+    config.save_session({"tabs": [{"name": "Radio", "kind": "", "folders": [os.path.join(media, "Stereo Album")],
+                                   "tracks": [{"path": "http://radio.example.com/live", "title": "FM"}]}],
+                         "view": 0, "playing_tab": 0, "current": -1})
+    w = _win(mpvmod)
+    w.restore_session()
+    assert w.pl.folders == [] and len(w.pl.tracks) == 1
+    w.close()

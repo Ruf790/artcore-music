@@ -1,6 +1,6 @@
 """ArtCore Music — an audio player on the mpv engine (libmpv) with a Qt interface."""
-VERSION_TUPLE = (2, 0, 0, 0)
-VERSION       = "2.0.0"
+VERSION_TUPLE = (2, 0, 1, 0)
+VERSION       = "2.0.1"
 APP_TITLE     = "ArtCore Music"
 APP_ID        = "ArtCore.Music"
 REPO          = "Ruf790/artcore-music"
