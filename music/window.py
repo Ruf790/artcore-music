@@ -512,11 +512,8 @@ class MainWindow(QMainWindow):
         self.bridge.update.connect(self._on_update_result)
         self.bridge.folders.connect(self._apply_folder_changes)
         self._watching = False
-        self.folder_timer = QTimer(self)
-        self.folder_timer.setInterval(20000)
-        self.folder_timer.timeout.connect(self._watch_tick)
-        self.folder_timer.start()
-        QTimer.singleShot(4000, self._watch_tick)          # after the session is back
+        # the folders are looked into once after the start (in a thread) and on F5 — no polling
+        QTimer.singleShot(4000, lambda: self.cfg.get("watch_folders", True) and self.refresh_folders(start=True))
         self.tags = TagReader(self.bridge)
         self.waves = Waveforms(mpv_module)
         self.waves.ready.connect(self._on_wave)
@@ -931,6 +928,7 @@ class MainWindow(QMainWindow):
         sc("Space", self.toggle_pause)
         sc("B", self.engine.ab_tap)
         sc("Ctrl+K", self.add_bookmark)
+        sc("F5", self.refresh_folders)
         sc("Ctrl+E", self.effects_dialog)
         sc("Ctrl+I", self.stats_dialog)
         sc("Shift+V", self.toggle_spectrum)
@@ -1620,7 +1618,7 @@ class MainWindow(QMainWindow):
             return
         row = min(self.view.indexOfTopLevelItem(self.items[u]) for u in uids if u in self.items)
         gone = [tr for tr in self.pl.tracks if tr.uid in uids]
-        self.pl.remove(uids, self.engine.cur)
+        self.pl.take_out(uids, self.engine.cur)
         if any(self.engine.queue_pos(tr) for tr in gone):
             self.engine.dequeue(gone)
         for u in uids:
@@ -1726,9 +1724,9 @@ class MainWindow(QMainWindow):
         m.addAction(style.icon("fa6s.broom"), t("remove_missing"), self.remove_missing)
         m.addAction(style.icon("fa6s.clone"), t("remove_dups"), self.remove_duplicates)
         if self.pl.folders:
-            a = m.addAction(style.icon("fa6s.folder-tree"), t("watch_this", len(self.pl.folders)))
+            a = m.addAction(style.icon("fa6s.rotate"), t("refresh_folders", len(self.pl.folders)) + "\tF5",
+                            self.refresh_folders)
             a.setToolTip("\n".join(self.pl.folders))
-            a.setEnabled(False)
         m.addAction(style.icon("fa6s.trash-can"), t("clear_pl"), self.clear_playlist)
         cm = m.addMenu(style.icon("fa6s.table-columns"), t("columns"))
         hidden = set(self.cfg.get("hidden_cols") or [])
@@ -1800,7 +1798,6 @@ class MainWindow(QMainWindow):
         if not add:
             self.engine.stop()
             self.pl.clear()
-            self.pl.folders = []
         elif self.cfg.get("skip_dups", True):
             tracks = self.pl.without_dups(tracks)
             if not tracks:
@@ -2175,12 +2172,16 @@ class MainWindow(QMainWindow):
         self._meters_need()
 
     # folders
-    def _watch_tick(self):
-        """Every 20 s (and when the window comes back): look into the folders of the lists in a thread."""
-        if not self.cfg.get("watch_folders", True) or self._watching:
+    def refresh_folders(self, start: bool = False):
+        """F5: look into the folders of the shown list again (start: of every list, once after the start).
+        The walk runs in a thread; new files come in, files that are gone go out."""
+        if self._watching:
             return
-        jobs = [(p, list(p.folders), list(p.tracks)) for p in self.pls if p.folders and not p.kind]
+        pls = [p for p in self.pls if not p.kind] if start else [self.pl]
+        jobs = [(p, list(p.folders), list(p.tracks)) for p in pls if p.folders]
         if not jobs:
+            if not start:
+                self.toast.show_text(t("no_folders"), 2200)
             return
         self._watching = True
 
@@ -2191,29 +2192,37 @@ class MainWindow(QMainWindow):
                     out.append((p, *scan_folders(folders, tracks)))
                 except Exception:
                     pass
-            self.bridge.folders.emit(out)
-        threading.Thread(target=run, daemon=True, name="watch-folders").start()
+            self.bridge.folders.emit((out, start))
+        threading.Thread(target=run, daemon=True, name="scan-folders").start()
 
-    def _apply_folder_changes(self, changes: list):
+    def _apply_folder_changes(self, result):
+        changes, start = result
         self._watching = False
-        touched = 0
+        added = removed = 0
         for p, new, gone in changes:
-            if p not in self.pls or (not new and not gone):
+            if p not in self.pls:
+                continue
+            new = p.without_dups(p.wanted(new))            # the list may have been cleared while the folders were read
+            gone = [u for u in gone if p.by_uid(u) is not None]
+            if not new and not gone:
                 continue
             if gone:
                 p.remove(set(gone), self.engine.cur if self.engine.pl is p else None)
             if new:
-                p.add(p.without_dups(new), current=self.engine.cur if self.engine.pl is p else None)
+                p.add(new, current=self.engine.cur if self.engine.pl is p else None)
                 self.tags.add(new)
-            touched += len(new) + len(gone)
+            added += len(new)
+            removed += len(gone)
             if p is self.pl:
                 self._rebuild_list()
             if p is self.engine.pl:
                 self.engine.requeue()
-        if touched:
+        if added or removed:
             self._tab_icons()
             self._list_changed()
-            self.toast.show_text(t("folders_synced", touched), 1600)
+            self.toast.show_text(t("folders_synced", added, removed), 2200)
+        elif not start:
+            self.toast.show_text(t("folders_same"), 1500)
 
     # ── A-B repeat, recording the radio ───────────────────────
     def _mode_ab_rec(self, tr: Track | None):
@@ -2798,6 +2807,9 @@ class MainWindow(QMainWindow):
             sm.addAction(style.icon(LIBRARY_KINDS[kind][1]), t(LIBRARY_KINDS[kind][0]),
                          lambda k=kind: self.open_library_tab(k))
         m.addAction(style.icon("fa6s.chart-pie"), t("stats") + "\tCtrl+I", self.stats_dialog)
+        a = m.addAction(style.icon("fa6s.rotate"), t("refresh_folders", len(self.pl.folders)) + "\tF5",
+                        self.refresh_folders)
+        a.setEnabled(bool(self.pl.folders))
         m.addAction(style.icon("fa6s.bookmark"), t("bookmarks") + "\tCtrl+K", self._bookmark_menu)
         if self.engine.queue:
             qm = m.addMenu(style.icon("fa6s.list-ol"), t("queue_n", len(self.engine.queue)))
@@ -3109,6 +3121,7 @@ class MainWindow(QMainWindow):
         self.pl.scroll = self.view.verticalScrollBar().value()
         play_pl = self.engine.pl if self.engine.pl in self.pls else self.pl
         s = {"tabs": [{"name": p.name, "kind": p.kind, "scroll": p.scroll, "folders": p.folders,
+                       "dropped": [list(k) for k in sorted(p.dropped)],
                        "tracks": [tr.to_dict() for tr in p.tracks] if not p.kind else []} for p in self.pls],
              "view": self.pls.index(self.pl),
              "playing_tab": self.pls.index(play_pl),
@@ -3138,6 +3151,9 @@ class MainWindow(QMainWindow):
                 self._fill_library(p)
             else:
                 p.add([Track.from_dict(x) for x in d.get("tracks", []) if isinstance(x, dict) and x.get("path")])
+                p.dropped = {(str(k[0]), float(k[1])) for k in (d.get("dropped") or [])}
+                if "dropped" not in d:             # saved by 2.0.0: it kept following the folders of cleared lists
+                    p.forget_empty_folders()
             pls.append(p)
         if not pls or not any(p.tracks for p in pls) and len(pls) == 1:
             return False
@@ -3305,7 +3321,6 @@ class MainWindow(QMainWindow):
         self.remote.shutdown()
         self.recorder.stop()
         self.stats.save()
-        self.folder_timer.stop()
         self.engine.shutdown()
         self.sleep_timer.stop()
         if self.tray is not None:
