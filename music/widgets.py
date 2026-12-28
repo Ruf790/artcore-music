@@ -4,9 +4,9 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
                            QRadialGradient)
-from PySide6.QtWidgets import (QAbstractItemView, QLabel, QListWidget, QListWidgetItem, QStyledItemDelegate,
+from PySide6.QtWidgets import (QAbstractItemView, QLabel, QListWidget, QListWidgetItem, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolButton, QTreeWidget, QWidget)
 
 from . import style
@@ -534,9 +534,11 @@ class SpeakerMap(QWidget):
 
 class GroupHead:
     """What the view draws above the first track of a group (filled in by the window)."""
-    __slots__ = ("key", "kind", "title", "sub", "cover", "folded", "count")
+    __slots__ = ("key", "kind", "title", "sub", "cover", "folded", "count", "right")
 
-    def __init__(self, key: str, kind: str, title: str, sub: str, cover=None, folded: bool = False, count: int = 1):
+    def __init__(self, key: str, kind: str, title: str, sub: str, cover=None, folded: bool = False, count: int = 1,
+                 right: str = ""):
+        self.right = right                       # number of tracks / length, at the right edge
         self.key, self.kind, self.title, self.sub = key, kind, title, sub
         self.cover = cover               # QPixmap | None | callable returning one (read when first drawn)
         self.folded = folded
@@ -555,8 +557,39 @@ class GroupDelegate(QStyledItemDelegate):
     def _head(self, index):
         return self.view.heads.get(index.siblingAtColumn(0).data(self.view.uid_role))
 
+    # 2.1: the format line under the title
+    LINE = 15
+
+    def _details(self, index) -> str:
+        return (index.data(self.view.uid_role + 1) or "") if self.view.details and index.column() == 1 else ""
+
+    def paint_row(self, painter, option, index):
+        if not self.view.details or index.column() != 1:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        title, opt.text = opt.text, ""
+        self.view.style().drawControl(QStyle.CE_ItemViewItem, opt, painter, self.view)
+        r = QRectF(option.rect).adjusted(5, 0, -5, 0)
+        small = QFont(self.view.font())
+        small.setPointSizeF(max(7.0, small.pointSizeF() - 2))
+        painter.save()
+        painter.setFont(opt.font)
+        th = painter.fontMetrics().height()
+        y = r.top() + (r.height() - th - self.LINE) / 2
+        painter.setPen(opt.palette.color(QPalette.Text))
+        painter.drawText(QRectF(r.left(), y, r.width(), th), Qt.AlignLeft | Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(title, Qt.ElideRight, int(r.width())))
+        painter.setFont(small)
+        painter.setPen(QColor(style.MUTED))
+        painter.drawText(QRectF(r.left(), y + th, r.width(), self.LINE), Qt.AlignLeft | Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(self._details(index), Qt.ElideRight, int(r.width())))
+        painter.restore()
+
     def sizeHint(self, option, index):
         sz = super().sizeHint(option, index)
+        if self.view.details:
+            sz = QSize(sz.width(), sz.height() + self.LINE)
         hd = self._head(index)
         if hd is None:
             return sz
@@ -572,12 +605,12 @@ class GroupDelegate(QStyledItemDelegate):
         hd = self._head(index)
         if hd is None:
             self._tint(painter, option.rect, index)
-            return super().paint(painter, option, index)
+            return self.paint_row(painter, option, index)
         row = QStyleOptionViewItem(option)
         row.rect.setTop(option.rect.top() + self.HEAD)
         if not hd.folded:
             self._tint(painter, row.rect, index)
-            super().paint(painter, row, index)
+            self.paint_row(painter, row, index)
         # the head goes over the whole width, drawn with the last visible column (after the row panels)
         if index.column() == self.view.last_column():
             r = QRectF(0, option.rect.top(), self.view.viewport().width(), self.HEAD)
@@ -612,6 +645,15 @@ class GroupDelegate(QStyledItemDelegate):
             p.drawPixmap(int(art.center().x() - 10), int(art.center().y() - 10), ic)
         tx = art.right() + 14
         tw = r.right() - tx - 40
+        if hd.right:
+            f = QFont(self.view.font())
+            f.setBold(True)
+            f.setPointSizeF(f.pointSizeF() - 1)
+            p.setFont(f)
+            p.setPen(QColor(style.MUTED))
+            rw = p.fontMetrics().horizontalAdvance(hd.right) + 4
+            p.drawText(QRectF(r.right() - 42 - rw, r.top(), rw, r.height() + 4), Qt.AlignRight | Qt.AlignVCenter, hd.right)
+            tw -= rw + 14
         f = QFont(self.view.font())
         f.setBold(True)
         f.setPointSizeF(f.pointSizeF() + 1.5)
@@ -638,11 +680,13 @@ class PlaylistView(QTreeWidget):
     files_dropped = Signal(list, int)        # paths, row (-1 = end)
     reordered = Signal()
     head_clicked = Signal(str)               # group key
+    resized = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("playlist")
         self.uid_role = Qt.UserRole + 1
+        self.details = False                             # a format line under every title
         self.heads: dict[int, GroupHead] = {}            # uid of a group's first track → its head
         self.setRootIsDecorated(False)
         self.setUniformRowHeights(True)
@@ -666,6 +710,10 @@ class PlaylistView(QTreeWidget):
         self.setUniformRowHeights(not heads)               # uniform heights are faster when there are none
         self.scheduleDelayedItemsLayout()
         self.viewport().update()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.resized.emit()
 
     def last_column(self) -> int:
         hdr = self.header()
@@ -738,9 +786,15 @@ class PlaylistView(QTreeWidget):
 class NowPanel(QWidget):
     """The left column: a soft glow of the album's colours behind the cover (when colours follow the cover)."""
 
+    resized = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.glow = False
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.resized.emit()
 
     def paintEvent(self, _):
         if not self.glow:
@@ -843,6 +897,48 @@ class LyricsView(QListWidget):
             if 0 <= r < len(self.lyr.times):
                 self.user_scrolled_at = 0.0
                 self.seek.emit(self.lyr.times[r])
+
+
+class StarsView(QWidget):
+    """Five stars to click: the rating of a track; a click on the present one clears it."""
+    picked = Signal(int)
+    STEP = 19
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rating = 0
+        self.hover = 0
+        self.setFixedSize(self.STEP * 5, 20)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_rating(self, n: int):
+        self.rating = n
+        self.update()
+
+    def _at(self, x: float) -> int:
+        return max(1, min(5, int(x // self.STEP) + 1))
+
+    def mouseMoveEvent(self, e):
+        self.hover = self._at(e.position().x())
+        self.update()
+
+    def leaveEvent(self, _):
+        self.hover = 0
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            n = self._at(e.position().x())
+            self.picked.emit(0 if n == self.rating else n)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        n = self.hover or self.rating
+        for i in range(5):
+            ic = style.icon("fa6s.star", style.STAR if i < n else style.STAR_OFF)
+            ic.paint(p, i * self.STEP + 1, 2, 16, 16)
+        p.end()
 
 
 class ClickLabel(QLabel):

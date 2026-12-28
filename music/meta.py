@@ -21,6 +21,8 @@ class Tags:
     track: str = ""
     disc: str = ""
     genre: str = ""
+    composer: str = ""
+    comment: str = ""
     length: float = 0.0
     bits: int = 0
     rate: int = 0
@@ -56,15 +58,17 @@ def _year(s: str) -> str:
 
 
 ID3_MAP = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2", "year": "TDRC",
-           "track": "TRCK", "disc": "TPOS", "genre": "TCON"}
+           "track": "TRCK", "disc": "TPOS", "genre": "TCON", "composer": "TCOM"}
 MP4_MAP = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "albumartist": "aART", "year": "\xa9day",
-           "track": "trkn", "disc": "disk", "genre": "\xa9gen"}
+           "track": "trkn", "disc": "disk", "genre": "\xa9gen", "composer": "\xa9wrt", "comment": "\xa9cmt"}
 VORBIS_MAP = {"title": "title", "artist": "artist", "album": "album", "albumartist": "albumartist", "year": "date",
-              "track": "tracknumber", "disc": "discnumber", "genre": "genre"}
+              "track": "tracknumber", "disc": "discnumber", "genre": "genre", "composer": "composer",
+              "comment": "comment"}
 ASF_MAP = {"title": "Title", "artist": "Author", "album": "WM/AlbumTitle", "albumartist": "WM/AlbumArtist",
-           "year": "WM/Year", "track": "WM/TrackNumber", "genre": "WM/Genre"}
+           "year": "WM/Year", "track": "WM/TrackNumber", "disc": "WM/PartOfSet", "genre": "WM/Genre",
+           "composer": "WM/Composer", "comment": "Description"}
 APE_MAP = {"title": "Title", "artist": "Artist", "album": "Album", "albumartist": "Album Artist", "year": "Year",
-           "track": "Track", "disc": "Disc", "genre": "Genre"}
+           "track": "Track", "disc": "Disc", "genre": "Genre", "composer": "Composer", "comment": "Comment"}
 
 
 def read(path: str) -> Tags:
@@ -96,6 +100,8 @@ def read(path: str) -> Tags:
     if cls == "ID3" or any(k[:4] in ("TIT2", "TPE1", "TALB", "APIC") for k in keys):
         for attr, frame in ID3_MAP.items():
             setattr(tg, attr, _first(tags.get(frame)))
+        tg.comment = next((_first(fr) for fr in tags.getall("COMM") if not fr.desc), "") \
+            if hasattr(tags, "getall") else ""
         tg.has_picture = any(k.startswith("APIC") for k in keys)
     elif cls == "MP4Tags":
         for attr, k in MP4_MAP.items():
@@ -162,6 +168,12 @@ def embedded_picture(path: str) -> bytes:
                             pics.append((pic.type, pic.data))
                         except Exception:
                             pass
+                elif lk == "wm/picture":                         # WMA: type, size, mime\0, description\0, data
+                    for x in tags[k]:
+                        raw = bytes(x.value)
+                        n = int.from_bytes(raw[1:5], "little")
+                        if 0 < n <= len(raw):
+                            pics.append((raw[0], raw[-n:]))
                 elif lk.startswith("cover art"):                 # APEv2: "name\0data"
                     raw = bytes(tags[k].value)
                     pics.append((3 if "front" in lk else 0, raw.split(b"\x00", 1)[-1]))
@@ -211,7 +223,7 @@ def cover_bytes(path: str) -> bytes:
 
 
 # ── writing ──────────────────────────────────────────────────
-EDITABLE = ("title", "artist", "album", "albumartist", "year", "track", "genre")
+EDITABLE = ("title", "artist", "album", "albumartist", "year", "track", "genre", "disc", "composer", "comment", "lyrics")
 
 
 def write(path: str, values: dict) -> None:
@@ -231,6 +243,17 @@ def write(path: str, values: dict) -> None:
     if isinstance(tags, ID3):                                # MP3, and the ID3 chunk of WAV / AIFF / DSF
         from mutagen import id3
         for attr, v in vals.items():
+            if attr == "comment":                            # the plain one; iTunes' own (iTunNORM…) stay
+                for k in [k for k, fr in tags.items() if k.startswith("COMM") and not fr.desc]:
+                    del tags[k]
+                if v:
+                    tags.add(id3.COMM(encoding=3, lang="eng", desc="", text=[v]))
+                continue
+            if attr == "lyrics":
+                tags.delall("USLT")
+                if v:
+                    tags.add(id3.USLT(encoding=3, lang="eng", desc="", text=v))
+                continue
             fid = ID3_MAP[attr]
             tags.delall(fid)
             if fid == "TDRC":
@@ -244,14 +267,14 @@ def write(path: str, values: dict) -> None:
         return
     if cls == "MP4Tags":
         for attr, v in vals.items():
-            k = MP4_MAP[attr]
-            if attr == "track":
-                old = tags.get("trkn") or [(0, 0)]
+            k = "\xa9lyr" if attr == "lyrics" else MP4_MAP[attr]
+            if attr in ("track", "disc"):
+                old = tags.get(k) or [(0, 0)]
                 n = int(_num(v) or 0)
                 if n:
-                    tags["trkn"] = [(n, old[0][1] if old and len(old[0]) > 1 else 0)]
+                    tags[k] = [(n, old[0][1] if old and len(old[0]) > 1 else 0)]
                 else:
-                    tags.pop("trkn", None)
+                    tags.pop(k, None)
             elif v:
                 tags[k] = [v]
             else:
@@ -259,26 +282,208 @@ def write(path: str, values: dict) -> None:
     elif cls == "APEv2":
         low = {k.lower(): k for k in tags.keys()}
         for attr, v in vals.items():
-            k = APE_MAP[attr]
-            if k.lower() in low:
-                del tags[low[k.lower()]]
+            k = "Lyrics" if attr == "lyrics" else APE_MAP[attr]
+            for x in (k.lower(), "unsyncedlyrics" if attr == "lyrics" else ""):
+                if x in low:
+                    del tags[low[x]]
             if v:
                 tags[k] = v
     elif cls == "ASFTags":
         for attr, v in vals.items():
-            k = ASF_MAP[attr]
+            k = "WM/Lyrics" if attr == "lyrics" else ASF_MAP[attr]
             if k in tags:
                 del tags[k]
             if v:
                 tags[k] = [v]
     else:                                                    # Vorbis comments
         for attr, v in vals.items():
-            k = VORBIS_MAP[attr]
-            for old in [x for x in tags.keys() if x.lower() == k or (attr == "year" and x.lower() == "year")]:
+            k = "lyrics" if attr == "lyrics" else VORBIS_MAP[attr]
+            also = {"year": "year", "albumartist": "album artist", "lyrics": "unsyncedlyrics"}.get(attr, k)
+            for old in {x.lower() for x in tags.keys()} & {k, also}:
                 del tags[old]
             if v:
                 tags[k] = [v]
     f.save()
+
+
+def image_mime(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return ""
+
+
+def write_picture(path: str, data: bytes) -> None:
+    """Store a JPEG / PNG as the front cover in the file's tags, in place of the pictures that count as its cover;
+    b"" removes them. Raises on failure."""
+    import base64
+
+    import mutagen
+    from mutagen.flac import FLAC, Picture
+    from mutagen.id3 import APIC, ID3
+    mime = image_mime(data)
+    if data and not mime:
+        raise ValueError("JPEG or PNG expected")
+    f = mutagen.File(path)
+    if f is None:
+        raise ValueError("unsupported file")
+    if f.tags is None:
+        f.add_tags()
+    tags = f.tags
+    cls = type(tags).__name__
+
+    def picture() -> Picture:
+        pic = Picture()
+        pic.type, pic.mime, pic.data = 3, mime, data
+        return pic
+
+    if isinstance(tags, ID3):
+        tags.delall("APIC")
+        if data:
+            tags.add(APIC(encoding=3, mime=mime, type=3, desc="", data=data))
+        try:
+            f.save(v2_version=3)
+        except TypeError:
+            f.save()
+        return
+    if isinstance(f, FLAC):
+        f.clear_pictures()
+        if data:
+            f.add_picture(picture())
+    elif cls == "MP4Tags":
+        from mutagen.mp4 import MP4Cover
+        if data:
+            tags["covr"] = [MP4Cover(data, MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG)]
+        else:
+            tags.pop("covr", None)
+    elif cls == "APEv2":
+        from mutagen.apev2 import BINARY, APEValue
+        for k in [k for k in tags.keys() if k.lower().startswith("cover art")]:
+            del tags[k]
+        if data:
+            name = b"cover.png" if mime == "image/png" else b"cover.jpg"
+            tags["Cover Art (Front)"] = APEValue(name + b"\x00" + data, BINARY)
+    elif cls == "ASFTags":
+        import struct
+        from mutagen.asf import ASFByteArrayAttribute
+        if "WM/Picture" in tags:
+            del tags["WM/Picture"]
+        if data:                                             # type, size, mime, description, data
+            raw = struct.pack("<BI", 3, len(data)) + (mime + "\0").encode("utf-16-le") + b"\0\0" + data
+            tags["WM/Picture"] = [ASFByteArrayAttribute(raw)]
+    else:                                                    # Ogg / Opus
+        for k in {x.lower() for x in tags.keys()} & {"metadata_block_picture", "coverart", "coverartmime"}:
+            del tags[k]
+        if data:
+            tags["metadata_block_picture"] = [base64.b64encode(picture().write()).decode("ascii")]
+    f.save()
+
+
+# ── everything about a file (the «File information» window) ──
+@dataclass
+class Info:
+    tags: Tags = field(default_factory=Tags)
+    kind: str = ""               # the tag format: ID3v2.3, Vorbis, APEv2, MP4, ASF ("" = none)
+    codec: str = ""
+    size: int = 0
+    mtime: float = 0.0
+    vbr: str = ""                # CBR / VBR / ABR where the file says so
+    encoder: str = ""
+    gain_track: str = ""
+    gain_album: str = ""
+    writable: bool = False
+    raw: list = field(default_factory=list)      # [(name, value)] every tag as it is stored
+    cuesheet: str = ""
+
+
+def _shown(v) -> str:
+    """A stored value as text; pictures and other binary data as their size."""
+    if isinstance(v, (list, tuple)):
+        return "; ".join(_shown(x) for x in v)
+    if type(v).__name__ == "APIC":
+        return f"<{v.mime}, {len(v.data)} B>"
+    if hasattr(v, "text") and not isinstance(v, str):
+        tx = v.text
+        return "; ".join(str(x) for x in tx) if isinstance(tx, list) else str(tx)
+    raw = getattr(v, "value", v)
+    if isinstance(raw, (bytes, bytearray)):
+        return f"<{len(raw)} B>"
+    return str(raw)
+
+
+def inspect(path: str) -> Info:
+    out = Info(codec=os.path.splitext(path)[1].lstrip(".").upper())
+    try:
+        st = os.stat(path)
+        out.size, out.mtime = st.st_size, st.st_mtime
+    except OSError:
+        return out
+    out.tags = read(path)
+    out.cuesheet = out.tags.cuesheet
+    try:
+        import mutagen
+        f = mutagen.File(path)
+    except Exception:
+        f = None
+    if f is None:
+        return out
+    info = f.info
+    codec = str(getattr(info, "codec", "") or "").lower()
+    if codec.startswith("alac"):
+        out.codec = "ALAC"
+    elif codec.startswith("mp4a"):
+        out.codec = "AAC"
+    mode = getattr(info, "bitrate_mode", None)
+    out.vbr = {1: "CBR", 2: "VBR", 3: "ABR"}.get(int(mode), "") if mode is not None else ""
+    out.encoder = str(getattr(info, "encoder_info", "") or "")
+    if out.tags.bitrate == 0 and out.tags.length and out.size:
+        out.tags.bitrate = round(out.size * 8 / out.tags.length / 1000)
+    tags = f.tags
+    if tags is None:
+        try:
+            f.add_tags()                              # in memory only: can this format hold tags at all?
+            out.writable = os.access(path, os.W_OK)
+        except Exception:
+            pass
+        return out
+    out.writable = os.access(path, os.W_OK)
+    cls = type(tags).__name__
+    from mutagen.id3 import ID3
+    if isinstance(tags, ID3):
+        out.kind = "ID3v" + ".".join(str(x) for x in tags.version[:2])
+    else:
+        out.kind = {"MP4Tags": "MP4", "APEv2": "APEv2", "ASFTags": "ASF"}.get(cls, "Vorbis")
+        if out.kind == "Vorbis" and not out.encoder:
+            out.encoder = str(getattr(tags, "vendor", "") or "")
+    try:
+        if out.kind == "Vorbis":
+            items = [(k.upper(), v) for k, v in tags]         # repeated names (two artists) stay apart
+        else:
+            items = [(str(k), v) for k, v in tags.items()]
+    except Exception:
+        items = []
+    for k, v in items:
+        low = k.lower()
+        text = f"<{len(v) * 3 // 4} B>" if low == "metadata_block_picture" else _shown(v)
+        out.raw.append((k, text))
+        if "replaygain_track_gain" in low:
+            out.gain_track = _gain(v)
+        elif "replaygain_album_gain" in low:
+            out.gain_album = _gain(v)
+        elif not out.encoder and low in ("tsse", "tenc", "encoder", "\xa9too", "wm/encodingsettings"):
+            out.encoder = text
+    for pic in getattr(f, "pictures", None) or []:
+        out.raw.append(("PICTURE", f"<{pic.mime}, {len(pic.data)} B>"))
+    out.raw.sort(key=lambda x: x[0].lower())
+    return out
+
+
+def _gain(v) -> str:
+    v = v[0] if isinstance(v, list) and v else v
+    if isinstance(v, bytes):                             # MP4 freeform atoms
+        return bytes(v).decode("utf-8", "replace").strip()
+    return _shown(v).strip()
 
 
 FILENAME_PATTERNS = {

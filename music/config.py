@@ -44,6 +44,7 @@ DEFAULTS = {
     "search_path":   True,          # the search also looks in folder names
     "search_clear_on_play": False,  # playing a found track clears the search
     "row_size":      "normal",      # compact | normal | large
+    "row_details":   True,          # 2.1: the format line under the title (FLAC · 44.1 kHz · 1049 kbps · 30.8 MB)
     "hidden_cols":   [],            # playlist columns switched off: n | artist | album | len | fav
     "confirm_clear": True,
     "skip_dups":     True,          # files already in the playlist are not added again

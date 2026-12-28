@@ -23,6 +23,10 @@ class Track:
     genre: str = ""
     length: float = 0.0                # seconds (0 = not known yet)
     tagged: bool = False               # tags were read
+    rate: int = 0                      # 2.1: Hz, bits, kbps and bytes for the second line of a row
+    bits: int = 0
+    kbps: int = 0
+    size: int = 0                      # 0 = not read yet (sessions of 2.0)
     uid: int = field(default=0, compare=False)
 
     @property
@@ -52,6 +56,19 @@ class Track:
         if self.length:
             return max(0.0, self.length - self.start)
         return 0.0
+
+    def details(self, units=("kHz", "kbps", "MB")) -> str:
+        """«FLAC · 44.1 kHz · 1049 kbps · 30.8 MB» (a CUE track without the size: the file is the whole album)."""
+        if self.is_stream:
+            return ""
+        bits = [os.path.splitext(self.path)[1].lstrip(".").upper()]
+        if self.rate:
+            bits.append((f"{self.bits}/" if self.bits > 16 else "") + f"{self.rate / 1000:g} {units[0]}")
+        if self.kbps:
+            bits.append(f"{self.kbps} {units[1]}")
+        if self.size and not self.is_cue:
+            bits.append(f"{self.size / 1048576:.1f} {units[2]}")
+        return " · ".join(b for b in bits if b)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -101,12 +118,31 @@ def is_audio(path: str) -> bool:
     return path.lower().endswith(AUDIO_EXT)
 
 
+def _fill_stream(t: Track, tg: meta.Tags) -> None:
+    try:
+        t.size = os.path.getsize(t.path)
+    except OSError:
+        return
+    t.rate, t.bits, t.kbps = tg.rate, tg.bits, tg.bitrate
+    if not t.kbps and tg.length:
+        t.kbps = round(t.size * 8 / tg.length / 1000)
+
+
+def fill_details(t: Track) -> bool:
+    """Only the format line, for tracks of a 2.0 session (their tags are known). True = something was read."""
+    if t.is_stream or t.size or not os.path.isfile(t.path):
+        return False
+    _fill_stream(t, meta.read(t.path))
+    return True
+
+
 def fill_tags(t: Track) -> Track:
     """Read the tags of a plain file (CUE tracks have theirs from the sheet; only the length is read)."""
     if t.is_stream:                          # an internet radio: the name from the playlist stays
         t.tagged = True
         return t
     tg = meta.read(t.path)
+    _fill_stream(t, tg)
     if t.is_cue:
         t.length = tg.length or t.length
         t.genre = t.genre or tg.genre

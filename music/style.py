@@ -134,7 +134,7 @@ def swatch(key: str, size: int = 20) -> QIcon:
 
 def btn_fg(button=None) -> str:
     """Icon colour for a tool button: white on the accent-coloured play button, the foreground elsewhere."""
-    if button is not None and button.objectName() == "play":
+    if button is not None and button.objectName() in ("play", "add"):
         return "#ffffff"
     return FG
 
@@ -390,6 +390,18 @@ QTreeWidget#playlist::item:hover {{ background: {H(18)}; }}
 QTreeWidget#playlist::item:selected {{ background: {ac(SEL_A)}; color: {FG}; }}
 QHeaderView::section {{ background: {PANEL}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER};
                         padding: 6px 6px; font-size: 9pt; font-weight: 600; }}
+QFrame#pathBar {{ background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 10px; }}
+QFrame#line {{ background: {BORDER}; border: none; }}
+QLabel#fieldName {{ color: {MUTED}; font-size: 9pt; }}
+QLineEdit#flat {{ background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 4px 8px; }}
+QLineEdit#flat:hover:!read-only {{ background: {H(16)}; }}
+QLineEdit#flat:focus:!read-only {{ background: {PANEL2}; border-color: {ACCENT}; }}
+QPlainTextEdit {{ background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 10px; padding: 6px; }}
+QPushButton#primary:disabled {{ background: {PANEL2}; color: {MUTED}; }}
+QToolButton#add {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {ACCENT}, stop:1 {ACCENT2});
+                   border: none; border-radius: 8px; color: #ffffff; font-weight: 600; padding: 7px 14px 7px 11px; }}
+QToolButton#add:hover {{ background: {ACCENT}; }}
+QToolButton#add::menu-indicator {{ image: none; width: 0; }}
 QSplitter::handle {{ background: transparent; }}
 QWidget#transport {{ background: {PANEL}; border-top: 1px solid {BORDER}; }}
 QWidget#nowPanel {{ background: transparent; }}

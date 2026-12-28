@@ -19,11 +19,11 @@ from .engine import Engine
 from .recorder import Recorder
 from .library import Bookmarks, Favorites, History, Stats
 from .i18n import t
-from .playlist import Playlist, Track, expand, fill_tags, is_url, scan_folders, write_m3u
+from .playlist import Playlist, Track, expand, fill_details, fill_tags, is_url, scan_folders, stream_title, write_m3u
 from .waveform import Waveforms, key_of
 from . import lyrics as lyrics_mod
 from .widgets import (ChannelMeters, ClickLabel, CoverView, ElideLabel, GroupHead, LevelState, LyricsView, NowPanel, PlaylistView,
-                      RoomMeters, SpectrumState, SpectrumView, Toast, WaveSeekBar, ctl_button, elide, fmt_time, recolor_buttons, set_btn_icon)
+                      RoomMeters, StarsView, SpectrumState, SpectrumView, Toast, WaveSeekBar, ctl_button, elide, fmt_time, recolor_buttons, set_btn_icon)
 from . import covercolor
 from .playlist import groups as make_groups
 
@@ -78,7 +78,7 @@ class TagReader:
 
     def add(self, tracks: list[Track]):
         for tr in tracks:
-            if not tr.tagged:
+            if not tr.tagged or not tr.size and not tr.is_stream:
                 self.q.put(tr)
 
     def _run(self):
@@ -86,10 +86,11 @@ class TagReader:
             tr = self.q.get()
             if tr is None:
                 break
-            if tr.tagged:
-                continue
             try:
-                fill_tags(tr)
+                if not tr.tagged:
+                    fill_tags(tr)
+                elif not fill_details(tr):
+                    continue
             except Exception:
                 tr.tagged = True
             with self.lock:
@@ -588,8 +589,10 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(24, 24, 18, 18)
         lay.setSpacing(6)
         self.cover = CoverView()
-        self.cover.setMinimumSize(240, 240)
+        self.cover.setMinimumSize(90, 90)
         self.cover.clicked.connect(self.jump_to_current)
+        self.cover.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.cover.customContextMenuRequested.connect(self._cover_menu)
         lay.addWidget(self.cover, 0)
         lay.addSpacing(10)
         self.t_title = ElideLabel()                    # one line, cut with … (the full title in the tooltip)
@@ -603,7 +606,22 @@ class MainWindow(QMainWindow):
         for lab in (self.t_title, self.t_artist, self.t_album):
             lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lay.addWidget(lab)
-        lay.addSpacing(6)
+        lay.addSpacing(4)
+        self.rate_row = QWidget()                      # 2.1: the rating, ★ and the file information
+        rr = QHBoxLayout(self.rate_row)
+        rr.setContentsMargins(0, 0, 0, 0)
+        rr.setSpacing(4)
+        self.stars = StarsView()
+        self.stars.setToolTip(t("rating_tip"))
+        self.stars.picked.connect(lambda n: self.engine.cur and self.set_rating([self.engine.cur], n))
+        rr.addWidget(self.stars)
+        rr.addStretch(1)
+        self.b_fav = ctl_button("mdi6.star-outline", t("fav"), 18, self._toggle_fav_current)
+        rr.addWidget(self.b_fav)
+        rr.addWidget(ctl_button("fa6s.circle-info", t("file_info") + " (F4)", 16,
+                                lambda: self.file_info(self.engine.cur)))
+        self.rate_row.hide()
+        lay.addWidget(self.rate_row)
         row = QHBoxLayout()
         self.t_format = QLabel()
         self.t_format.setObjectName("format")
@@ -628,6 +646,7 @@ class MainWindow(QMainWindow):
         for mw in (self.meters, self.spectrum):
             mw.setContextMenuPolicy(Qt.CustomContextMenu)
             mw.customContextMenuRequested.connect(self._meters_menu)
+        lay.addSpacing(8)
         self.t_next = QLabel()
         self.t_next.setObjectName("hint")
         self.t_next.setWordWrap(True)
@@ -640,7 +659,31 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         self.now_lay = lay
         self._lyr = None
+        w.resized.connect(self._fit_now)
         return w
+
+    def _fit_now(self):
+        """The left column in a low window: «up next» goes first, then the cover gets smaller."""
+        if not hasattr(self, "now_lay"):
+            return
+        h = self.now_panel.height()
+        lyr = not self.lyrics.isHidden()
+        self.t_next.setVisible(h >= 560 and not (lyr and h < 700))
+        rest = sum(w.sizeHint().height() if w not in (self.meters, self.spectrum) else w.height()
+                   for w in (self.t_title, self.t_artist, self.t_album, self.rate_row, self.meters, self.spectrum,
+                             self.t_next) if not w.isHidden())
+        rest += 34 + 42 + 90 + (120 if lyr else 0)           # the format line, the margins, the gaps, some lyrics
+        self.cover.setMaximumHeight(max(90, min(220 if lyr else 16777215, h - rest)))
+
+    def _fit_list(self):
+        """A narrow list keeps the titles readable: the rating column goes first, then the artist."""
+        w = self.view.viewport().width()
+        self.search.setFixedWidth(220 if w > 620 else 130)
+        hidden = set(self.cfg.get("hidden_cols") or [])
+        for key, col, least in (("rating", COL_RATE, 600), ("artist", COL_ARTIST, 470)):
+            want = key in hidden or w < least
+            if self.view.isColumnHidden(col) != want:
+                self.view.setColumnHidden(col, want)
 
     # ── lyrics ────────────────────────────────────────────────
     def _load_lyrics(self, tr: Track | None):
@@ -661,7 +704,7 @@ class MainWindow(QMainWindow):
         self.b_lyrics.style().polish(self.b_lyrics)
         # the spacer at the end takes the room only when there are no lyrics
         self.now_lay.setStretch(self.now_lay.count() - 1, 0 if on else 1)
-        self.cover.setMaximumHeight(220 if on else 16777215)
+        self._fit_now()
         if on:
             self.lyrics.set_pos(self._last_pos[0])
 
@@ -678,6 +721,7 @@ class MainWindow(QMainWindow):
         show_bars = under and not spec_style
         self.meters.setVisible(show_bars)
         self.spectrum.setVisible(under and spec_style)
+        self._fit_now()
         room = self.levels_win is not None and self.levels_win.isVisible()
         big = self.spec_win is not None and self.spec_win.isVisible()
         want_spec = (under and spec_style) or big
@@ -733,10 +777,9 @@ class MainWindow(QMainWindow):
         self.pl_title = QLabel(t("playlist"))
         self.pl_title.setStyleSheet("font-size: 12pt; font-weight: 700;")
         top.addWidget(self.pl_title)
-        self.pl_count = QLabel()
+        self.pl_count = ElideLabel()
         self.pl_count.setObjectName("hint")
-        top.addWidget(self.pl_count)
-        top.addStretch(1)
+        top.addWidget(self.pl_count, 1)
         self.search = QLineEdit()
         self.search.setPlaceholderText(t("search"))
         self.search.setClearButtonEnabled(True)
@@ -749,12 +792,12 @@ class MainWindow(QMainWindow):
         self.search.returnPressed.connect(self._play_first_visible)
         top.addWidget(self.search)
         top.addSpacing(4)
-        top.addWidget(ctl_button("fa6s.file-circle-plus", t("add_files") + " (Ctrl+O)", 17, self.add_files_dialog))
-        top.addWidget(ctl_button("fa6s.folder-plus", t("add_folder") + " (Ctrl+Shift+O)", 17, self.add_folder_dialog))
-        top.addWidget(ctl_button("fa6s.tower-broadcast", t("add_url") + " (Ctrl+U)", 17, self.add_url_dialog))
-        top.addWidget(ctl_button("fa6s.folder-open", t("load_pl") + " (Ctrl+L)", 17, self.load_playlist_dialog))
-        top.addWidget(ctl_button("fa6s.floppy-disk", t("save_pl") + " (Ctrl+S)", 17, self.save_playlist_dialog))
-        top.addWidget(ctl_button("fa6s.trash-can", t("clear_pl"), 17, self.clear_playlist))
+        self.b_add = ctl_button("fa6s.plus", t("add_tip"), 14, self._add_menu, "add")
+        self.b_add.setText(t("add"))
+        self.b_add.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        top.addWidget(self.b_add)
+        self.b_plmenu = ctl_button("fa6s.ellipsis", t("pl_menu"), 18, self._pl_menu)
+        top.addWidget(self.b_plmenu)
         lay.addLayout(top)
         tabs = QHBoxLayout()
         tabs.setSpacing(2)
@@ -799,12 +842,14 @@ class MainWindow(QMainWindow):
         self.view.setColumnWidth(COL_FAV, 30)
         self.view.setColumnWidth(COL_RATE, 100)
         self.view.itemClicked.connect(self._item_clicked)
+        self.view.itemSelectionChanged.connect(self._show_count)
         cols = self.cfg.get("columns") or []
         if len(cols) == 2:
             self.view.setColumnWidth(COL_ARTIST, int(cols[0]))
             self.view.setColumnWidth(COL_ALBUM, int(cols[1]))
         self.view.itemActivated.connect(lambda it, _c: self._activate(it))
         self.view.head_clicked.connect(self.toggle_group)
+        self.view.resized.connect(self._fit_list)
         self._groups: list = []
         self.group_timer = QTimer(self)
         self.group_timer.setSingleShot(True)
@@ -823,6 +868,38 @@ class MainWindow(QMainWindow):
         self.empty.setStyleSheet(f"color: {style.MUTED}; font-size: 11pt;")
         self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
         return w
+
+    def _add_menu(self):
+        m = QMenu(self)
+        m.addAction(style.icon("fa6s.file-circle-plus"), t("add_files") + "\tCtrl+O", self.add_files_dialog)
+        m.addAction(style.icon("fa6s.folder-plus"), t("add_folder") + "\tCtrl+Shift+O", self.add_folder_dialog)
+        m.addAction(style.icon("fa6s.tower-broadcast"), t("add_url") + "\tCtrl+U", self.add_url_dialog)
+        m.addSeparator()
+        m.addAction(style.icon("fa6s.folder-open"), t("load_pl") + "\tCtrl+L", self.load_playlist_dialog)
+        m.exec(self.b_add.mapToGlobal(QPoint(0, self.b_add.height() + 4)))
+
+    def _pl_actions(self, m: QMenu):
+        """What concerns the whole playlist (the ⋯ button, and the end of the right-click menu)."""
+        sm = m.addMenu(style.icon("fa6s.arrow-down-a-z"), t("sort"))
+        for key in ("path", "artist", "album", "title", "length"):
+            sm.addAction(t("sort_" + key), lambda k=key: self.sort_playlist(k))
+        m.addAction(style.icon("fa6s.broom"), t("remove_missing"), self.remove_missing)
+        m.addAction(style.icon("fa6s.clone"), t("remove_dups"), self.remove_duplicates)
+        if self.pl.folders:
+            a = m.addAction(style.icon("fa6s.rotate"), t("refresh_folders", len(self.pl.folders)) + "\tF5",
+                            self.refresh_folders)
+            a.setToolTip("\n".join(self.pl.folders))
+
+    def _pl_menu(self):
+        m = QMenu(self)
+        m.addAction(style.icon("fa6s.folder-open"), t("load_pl") + "\tCtrl+L", self.load_playlist_dialog)
+        m.addAction(style.icon("fa6s.floppy-disk"), t("save_pl") + "\tCtrl+S", self.save_playlist_dialog)
+        m.addSeparator()
+        self._pl_actions(m)
+        m.addSeparator()
+        m.addAction(style.icon("fa6s.trash-can"), t("clear_pl"), self.clear_playlist)
+        at = self.b_plmenu.mapToGlobal(QPoint(self.b_plmenu.width(), self.b_plmenu.height() + 4))
+        m.exec(QPoint(at.x() - m.sizeHint().width(), at.y()))
 
     def _build_transport(self) -> QWidget:
         w = QWidget()
@@ -860,7 +937,6 @@ class MainWindow(QMainWindow):
         self.b_stop = ctl_button("fa6s.stop", t("stop"), 18, self.stop)
         left = QHBoxLayout()
         left.setSpacing(4)
-        left.addStretch(1)
         # A-B repeat (files) and recording (radio): only one of the two is shown
         self.b_ab = QToolButton()
         self.b_ab.setObjectName("ctl")
@@ -888,7 +964,7 @@ class MainWindow(QMainWindow):
         left.addWidget(self.b_speed)
         self.b_mark = ctl_button("fa6s.bookmark", t("bookmarks") + " (Ctrl+K)", 16, self._bookmark_menu)
         left.addWidget(self.b_mark)
-        left.addSpacing(8)
+        left.addStretch(1)
         row.addLayout(left, 1)
         for b in (self.b_shuffle, self.b_stop, self.b_prev, self.b_play, self.b_next, self.b_repeat):
             row.addWidget(b)
@@ -963,6 +1039,9 @@ class MainWindow(QMainWindow):
         sc("Ctrl+Shift+Tab", lambda: self.tabbar.setCurrentIndex((self.tabbar.currentIndex() - 1) % self.tabbar.count()))
         sc("Ctrl+D", self.toggle_fav_selected)
         sc("F2", not_typing(self.edit_tags_selected))
+        sc("F4", self.file_info)
+        sc("Alt+O", self.show_selected_folder)
+        sc("Ctrl+C", not_typing(self.copy_files))
         sc("L", self.toggle_lyrics)
         sc("V", self.toggle_levels)
         sc("Ctrl+Q", lambda: self.queue_selected(front=True))
@@ -1192,6 +1271,7 @@ class MainWindow(QMainWindow):
         for x in sel:
             self.favs.set(x, on)
         self._refresh_all()
+        self._sync_rate_row()
         self.toast.show_text(t("fav_on") if on else t("fav_off"), 1100)
 
     def _item_clicked(self, it: QTreeWidgetItem, col: int):
@@ -1213,6 +1293,7 @@ class MainWindow(QMainWindow):
         if tr is not None:
             self.favs.toggle(tr)
             self._fill_item(it, tr)
+            self._sync_rate_row()
 
     def queue_selected(self, front: bool = True):
         sel = self._selected_tracks()
@@ -1237,6 +1318,119 @@ class MainWindow(QMainWindow):
         if p is not None and p is not self.engine.pl:
             self._set_playing_pl(p, tr)
         self.engine.play(tr)
+
+    # ── 2.1: file information, files to the clipboard, other playlists ──
+    def _sel_or_current(self) -> Track | None:
+        sel = self._selected_tracks()
+        return sel[0] if sel else self.engine.cur
+
+    def file_info(self, tr: Track | None = None):
+        tr = tr or self._sel_or_current()
+        if tr is None:
+            return
+        if tr.is_stream:
+            self.toast.show_text(t("fi_none"), 1500)
+            return
+        from .fileinfo import FileInfoDialog
+        d = FileInfoDialog(self, tr)
+        d.exec()
+        d.deleteLater()
+
+    def write_tags(self, path: str, fn) -> str:
+        """Run fn(), which rewrites the tags of `path`: the file is closed while it plays and goes on after; then
+        every row of that file is refreshed. Returns the error ("" = done)."""
+        token = self.engine.release(path)
+        err = ""
+        try:
+            fn()
+        except Exception as e:
+            err = str(e) or type(e).__name__
+        finally:
+            self.engine.reopen(token)
+        same = os.path.normcase(path)
+        for p in self.pls:
+            for tr in p.tracks:
+                if not tr.is_stream and not tr.is_cue and os.path.normcase(tr.path) == same:
+                    try:
+                        fill_tags(tr)
+                    except Exception:
+                        tr.tagged = True
+                    self._refresh_item(tr.uid)
+        cur = self.engine.cur
+        if cur is not None and os.path.normcase(cur.path) == same:
+            self._tags_path = ""
+            self._cover_key = None
+            self._show_track(cur)
+            self._load_lyrics(cur)
+        for hd in self.view.heads.values():              # a new cover may be the album's
+            hd.title = ""
+        self._list_changed()
+        return err
+
+    def select_track(self, tr: Track):
+        it = self.items.get(tr.uid)
+        if it is not None and not it.isHidden():
+            self.view.setCurrentItem(it)
+            self.view.scrollToItem(it)
+
+    def show_selected_folder(self):
+        tr = self._sel_or_current()
+        if tr is not None and not tr.is_stream and os.path.exists(tr.path):
+            winint.show_in_explorer(tr.path)
+
+    def copy_files(self):
+        """The selected files to the clipboard, to paste in Explorer."""
+        from PySide6.QtCore import QMimeData, QUrl
+        files = self._sound_files()
+        if not files:
+            return
+        md = QMimeData()
+        md.setUrls([QUrl.fromLocalFile(os.path.abspath(p)) for p in files])
+        QApplication.clipboard().setMimeData(md)
+        self.toast.show_text(t("copied_n", len(files)), 1200)
+
+    def send_to(self, p: Playlist):
+        """Copies of the selected tracks go to the end of another playlist."""
+        from dataclasses import replace
+        sel = self._selected_tracks()
+        if not sel or p not in self.pls:
+            return
+        p.add([replace(tr, uid=0) for tr in sel])
+        self._dirty = True
+        self.dirty_timer.start()
+        if p is self.engine.pl:
+            self.engine.requeue()
+        if self.remote is not None:
+            self.remote.touch()
+        self.toast.show_text(t("sent_n", len(sel), p.name), 1300)
+
+    def _toggle_fav_current(self):
+        cur = self.engine.cur
+        if cur is not None:
+            self.favs.toggle(cur)
+            self._refresh_item(cur.uid)
+            self._sync_rate_row()
+
+    def _sync_rate_row(self):
+        cur = self.engine.cur
+        self.rate_row.setVisible(cur is not None and not cur.is_stream)
+        if cur is None:
+            return
+        self.stars.set_rating(self.stats.rating(cur) if not cur.is_stream else 0)
+        on = self.favs.has(cur)
+        set_btn_icon(self.b_fav, "fa6s.star" if on else "mdi6.star-outline")
+        self.b_fav.setToolTip(t("unfav") if on else t("fav"))
+
+    def _cover_menu(self, pos):
+        cur = self.engine.cur
+        if cur is None or cur.is_stream:
+            return
+        m = QMenu(self)
+        m.addAction(style.icon("fa6s.circle-info"), t("file_info") + "\tF4", lambda: self.file_info(cur))
+        if os.path.exists(cur.path):
+            m.addAction(style.icon("fa6s.folder-open"), t("show_in_folder"), lambda: winint.show_in_explorer(cur.path))
+        m.addAction(style.icon("fa6s.crosshairs"), t("jump") + "\tCtrl+J", self.jump_to_current)
+        m.exec(self.cover.mapToGlobal(pos))
 
     def edit_tags_selected(self):
         from .dialogs import TagEditorDialog
@@ -1283,6 +1477,8 @@ class MainWindow(QMainWindow):
         d = tr.duration()
         it.setText(COL_LEN, t("live") if tr.is_stream else fmt_time(d) if d else "")
         it.setToolTip(COL_TITLE, path_tip(tr))
+        units = (t("unit_khz"), t("unit_kbps"), t("unit_mb"))
+        it.setData(COL_TITLE, UID + 1, stream_title(tr.path) if tr.is_stream else tr.details(units))
         playing = self.engine.cur is not None and tr.uid == self.engine.cur.uid
         f = QFont(self.view.font())
         f.setBold(playing)
@@ -1355,10 +1551,10 @@ class MainWindow(QMainWindow):
         try:
             for g in gs:
                 fold = g.key in folded
-                title, sub, cover = self._head_text(g)
+                title, sub, cover, right = self._head_text(g)
                 hd = old.get(g.key)
-                if hd is None or hd.title != title or hd.sub != sub:
-                    hd = GroupHead(g.key, g.kind, title, sub, cover)
+                if hd is None or hd.title != title or hd.sub != sub or hd.right != right:
+                    hd = GroupHead(g.key, g.kind, title, sub, cover, right=right)
                 hd.folded = fold
                 hd.count = len(g.tracks)
                 heads[g.first.uid] = hd
@@ -1374,13 +1570,13 @@ class MainWindow(QMainWindow):
     def _head_text(self, g):
         n = len(g.tracks)
         length = g.length()
+        right = " · ".join(b for b in (t("grp_tracks", n), fmt_time(length) if length else "") if b)
         if g.kind == "radio":
-            return t("grp_radio"), t("grp_stations", n), None
+            return t("grp_radio"), t("grp_stations", n), None, ""
         if g.kind == "singles":
-            return t("grp_singles"), " · ".join(b for b in (t("grp_tracks", n), fmt_time(length) if length else "") if b), None
+            return t("grp_singles"), self._group_formats(g), None, right
         first = g.first
-        ext = os.path.splitext(first.path)[1].lstrip(".").upper()
-        bits = [g.artist(), g.year(), ext, t("grp_tracks", n), fmt_time(length) if length else ""]
+        bits = [g.artist(), g.year(), self._group_formats(g)]
         path = first.path
 
         def cover():
@@ -1393,7 +1589,12 @@ class MainWindow(QMainWindow):
             pm = QPixmap()
             pm.loadFromData(data)
             return pm.scaled(96, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation) if not pm.isNull() else None
-        return g.album() or os.path.basename(os.path.dirname(path)), " · ".join(b for b in bits if b), cover
+        return g.album() or os.path.basename(os.path.dirname(path)), " · ".join(b for b in bits if b), cover, right
+
+    @staticmethod
+    def _group_formats(g) -> str:
+        exts = list(dict.fromkeys(os.path.splitext(x.path)[1].lstrip(".").upper() for x in g.tracks))
+        return ", ".join(exts[:4])
 
     def toggle_group(self, key: str, fold: bool | None = None):
         folded = self._folded()
@@ -1436,8 +1637,7 @@ class MainWindow(QMainWindow):
     def _list_changed(self):
         self.group_timer.start()
         n = len(self.pl.tracks)
-        total = sum(tr.duration() for tr in self.pl.tracks)
-        self.pl_count.setText(t("pl_count", n, fmt_time(total)) if n else "")
+        self._show_count()
         self.pl_title.setText(self.pl.name)
         self.empty.setVisible(n == 0)
         self.empty.resize(self.view.viewport().size())
@@ -1447,6 +1647,21 @@ class MainWindow(QMainWindow):
         self.dirty_timer.start()
         if getattr(self, "remote", None) is not None:
             self.remote.touch()
+
+    @staticmethod
+    def _sum_text(tracks: list[Track]) -> str:
+        """«8:05:12 · 3.42 GB» — a CUE album's file counts once."""
+        from .fileinfo import human_size
+        size = sum({tr.path: tr.size for tr in tracks}.values())
+        return fmt_time(sum(tr.duration() for tr in tracks)) + (" · " + human_size(size) if size else "")
+
+    def _show_count(self):
+        n = len(self.pl.tracks)
+        text = t("pl_count", n, self._sum_text(self.pl.tracks)) if n else ""
+        if n and len(self.view.selectedItems()) > 1:
+            sel = self._selected_tracks()
+            text += "   |   " + t("sel_count", len(sel), self._sum_text(sel))
+        self.pl_count.setText(text)
 
     def _refresh_item(self, uid: int):
         it = self.items.get(uid)
@@ -1553,12 +1768,15 @@ class MainWindow(QMainWindow):
 
     def _apply_view_options(self):
         pad = ROW_PAD.get(self.cfg.get("row_size", "normal"), 5)
+        self.view.details = bool(self.cfg.get("row_details", True))
         self.view.setStyleSheet(f"QTreeWidget#playlist::item {{ padding: {pad}px 4px; border: none; }}")
+        self.view.scheduleDelayedItemsLayout()
         hidden = set(self.cfg.get("hidden_cols") or [])
         if self.cfg.get("groups", True):
             hidden.add("album")                       # the album is in the group's head
         for key, col in COL_KEYS.items():
             self.view.setColumnHidden(col, key in hidden)
+        self._fit_list()
         if self._searching:
             self._filter(self.search.text())
         self._regroup()
@@ -1692,6 +1910,8 @@ class MainWindow(QMainWindow):
             fav = trk is not None and self.favs.has(trk)
             m.addAction(style.icon("fa6s.star", style.STAR if not fav else style.MUTED),
                         (t("unfav") if fav else t("fav")) + "\tCtrl+D", self.toggle_fav_selected)
+            if trk is not None and not trk.is_stream:
+                m.addAction(style.icon("fa6s.circle-info"), t("file_info") + "\tF4", lambda: self.file_info(trk))
             m.addAction(style.icon("fa6s.pen"), t("edit_tags") + "\tF2", self.edit_tags_selected)
             if trk is not None and not trk.is_stream:
                 rm = m.addMenu(style.icon("fa6s.ranking-star", style.STAR), t("rating"))
@@ -1705,11 +1925,17 @@ class MainWindow(QMainWindow):
             m.addAction(style.icon("fa6s.trash-can"), t("remove") + "\tDel", self.remove_selected)
             tr = self.pl.by_uid(uid)
             if tr is not None and os.path.exists(tr.path):
-                m.addAction(style.icon("fa6s.folder-open"), t("show_in_folder"),
+                m.addAction(style.icon("fa6s.folder-open"), t("show_in_folder") + "\tAlt+O",
                             lambda p=tr.path: winint.show_in_explorer(p))
             files = self._sound_files(tr)
             if files:
+                m.addAction(style.icon("fa6s.copy"), t("copy_files") + "\tCtrl+C", self.copy_files)
                 m.addAction(style.icon("fa6s.wave-square"), t("snd_open"), lambda f=files: self.open_in_sound(f))
+            others = [p for p in self.pls if p is not self.pl and not p.kind]
+            if others:
+                om = m.addMenu(style.icon("fa6s.share"), t("send_to"))
+                for p in others:
+                    om.addAction(p.name.replace("&", "&&"), lambda _=False, p=p: self.send_to(p))
             m.addSeparator()
         m.addAction(style.icon("fa6s.crosshairs"), t("jump") + "\tCtrl+J", self.jump_to_current)
         if it is not None:
@@ -1718,15 +1944,7 @@ class MainWindow(QMainWindow):
                             lambda u=uid: self.set_stop_after(None if self.engine.stop_after == u else u))
             a.setCheckable(True)
             a.setChecked(self.engine.stop_after == uid)
-        sm = m.addMenu(style.icon("fa6s.arrow-down-a-z"), t("sort"))
-        for key in ("path", "artist", "album", "title", "length"):
-            sm.addAction(t("sort_" + key), lambda k=key: self.sort_playlist(k))
-        m.addAction(style.icon("fa6s.broom"), t("remove_missing"), self.remove_missing)
-        m.addAction(style.icon("fa6s.clone"), t("remove_dups"), self.remove_duplicates)
-        if self.pl.folders:
-            a = m.addAction(style.icon("fa6s.rotate"), t("refresh_folders", len(self.pl.folders)) + "\tF5",
-                            self.refresh_folders)
-            a.setToolTip("\n".join(self.pl.folders))
+        self._pl_actions(m)
         m.addAction(style.icon("fa6s.trash-can"), t("clear_pl"), self.clear_playlist)
         cm = m.addMenu(style.icon("fa6s.table-columns"), t("columns"))
         hidden = set(self.cfg.get("hidden_cols") or [])
@@ -2059,6 +2277,7 @@ class MainWindow(QMainWindow):
             self.stats.set_rating(x, n)
             self._refresh_item(x.uid)
         self.stats.save()
+        self._sync_rate_row()
         self.toast.show_text(t("rated", stars(n)) if n else t("rating_cleared"), 1000)
 
     def remove_duplicates(self):
@@ -2370,6 +2589,7 @@ class MainWindow(QMainWindow):
 
     def _show_track(self, tr: Track | None):
         self._meters_need()
+        self._sync_rate_row()
         if tr is None:
             self._load_wave(None)
             self._load_lyrics(None)
@@ -3291,6 +3511,8 @@ class MainWindow(QMainWindow):
                 self._media_keys(True)
 
     def resizeEvent(self, e):
+        self.l_vol.setVisible(self.width() >= 860)
+        self.vol.setFixedWidth(120 if self.width() >= 860 else 80)
         super().resizeEvent(e)
         self.empty.resize(self.view.viewport().size())
 
