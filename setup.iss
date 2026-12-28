@@ -3,7 +3,7 @@
 ; Expects the PyInstaller output in dist\ArtCoreMusic\.
 
 #define AppName      "ArtCore Music"
-#define AppVersion   "2.0.1"
+#define AppVersion   "2.1.0"
 #define AppPublisher "ArtCore"
 #define AppURL       "https://github.com/Ruf790/artcore-music"
 #define AppExe       "ArtCoreMusic.exe"

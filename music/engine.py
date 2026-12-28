@@ -304,6 +304,37 @@ class Engine(QObject):
             self.decks.append(d)
         return self.decks[1 - self.active]
 
+    # ── a file about to be rewritten (its tags) ───────────────
+    def release(self, path: str):
+        """Let go of a file whose tags are about to be written: the bytes move under a playing file otherwise.
+        Returns what reopen() needs to go on from the same place (None: it was not open)."""
+        same = lambda tr: tr is not None and os.path.normcase(tr.path) == os.path.normcase(path)   # noqa: E731
+        if self.dead:
+            return None
+        self._end_fade()
+        d = self.deck
+        if self.stopped or self.cur is None or self.cur.is_stream or not same(self.cur):
+            if same(d.queued):                           # mpv may have opened the next track already
+                d.queue(None)
+            return None
+        pos = max(0.0, float(d.get("time-pos", 0) or 0) - self.cur.start)
+        token = (self.cur, pos, self.paused)
+        d.pending = True                                 # nothing of this is an end of the track
+        d.queued = None
+        d.m.command("stop")
+        t0 = time.monotonic()
+        while d.get("path") is not None and time.monotonic() - t0 < 1.5:
+            time.sleep(0.01)
+        return token
+
+    def reopen(self, token):
+        """After release(): the same track from the same place; no new play is counted."""
+        if token is None or self.dead or self.cur is not token[0]:
+            self.requeue()
+            return
+        self._seek_guard = time.monotonic() + 0.4
+        self.deck.load(*token)
+
     # ── commands ──────────────────────────────────────────────
     def play(self, track: Track, offset: float = 0.0, paused: bool = False):
         if self.dead:

@@ -71,7 +71,7 @@ def parse(text: str, source: str = "") -> Lyrics | None:
     return Lyrics(plain, [], source) if any(x.strip() for x in plain) else None
 
 
-def _read(path: str) -> str:
+def read_text(path: str) -> str:
     try:
         with open(path, "rb") as f:
             raw = f.read(512 * 1024)
@@ -82,7 +82,7 @@ def _read(path: str) -> str:
     return cue.decode(raw)
 
 
-def _sidecar(path: str) -> str:
+def sidecar(path: str) -> str:
     """«Song.lrc» (any case), then «Song.txt», in the folder of the track or its Lyrics sub-folder."""
     folder, base = os.path.split(path)
     stem = os.path.splitext(base)[0].lower()
@@ -118,7 +118,7 @@ def embedded(path: str) -> str:
             return str(tags[k].text or "")
     for k in keys:
         lk = str(k).lower()
-        if lk in ("lyrics", "unsyncedlyrics", "\xa9lyr", "unsynced lyrics"):
+        if lk in ("lyrics", "unsyncedlyrics", "\xa9lyr", "unsynced lyrics", "wm/lyrics"):
             v = tags[k]
             if isinstance(v, list):
                 v = v[0] if v else ""
@@ -130,9 +130,9 @@ def embedded(path: str) -> str:
 def load(tr: Track | None) -> Lyrics | None:
     if tr is None or tr.is_stream or tr.is_cue:
         return None
-    side = _sidecar(tr.path)
+    side = sidecar(tr.path)
     if side:
-        lyr = parse(_read(side), side)
+        lyr = parse(read_text(side), side)
         if lyr is not None:
             return lyr
     text = embedded(tr.path)
